@@ -7,7 +7,7 @@ on:
 
 jobs:
   go:
-    name: Go Build, Vet & Race Tests
+    name: Go Test, Vet & Build
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -19,29 +19,33 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Download dependencies
+        run: go mod download
+
       - name: Check formatting
-        run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            echo "Unformatted Go files:"
-            echo "$unformatted"
-            exit 1
-          fi
+        run: test -z "$(gofmt -l .)"
 
       - name: Run go vet
         run: go vet ./...
 
-      - name: Build CLI and server
-        run: |
-          go build ./cmd/codepilot
-          go build ./cmd/codepilot-server
+      - name: Run tests
+        run: go test ./...
 
-      - name: Run tests with race detector and coverage
-        run: go test -race -cover ./internal/... ./test/benchmarks/...
+      - name: Run tests with race detector
+        run: go test -race ./...
+
+      - name: Build CLI and HTTP server
+        run: |
+          mkdir -p bin
+          go build -o bin/codepilot ./cmd/codepilot
+          go build -o bin/codepilot-server ./cmd/codepilot-server
 
   web:
     name: Web Build
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -54,9 +58,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
 
       - name: Install dependencies
-        working-directory: web
         run: npm ci
 
-      - name: Build UI
-        working-directory: web
+      - name: Build frontend
         run: npm run build
