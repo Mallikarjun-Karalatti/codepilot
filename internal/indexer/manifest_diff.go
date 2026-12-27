@@ -21,6 +21,11 @@ type RepositoryManifest struct {
 	GeneratedAt            time.Time               `json:"generated_at"`
 	ExcludedDirectories    []string                `json:"excluded_directories,omitempty"`
 	IncludeTests           bool                    `json:"include_tests"`
+	VectorFile             string                  `json:"vector_file,omitempty"`
+	VectorSHA256           string                  `json:"vector_sha256,omitempty"`
+	VectorDType            string                  `json:"vector_dtype,omitempty"`
+	VectorDim              int                     `json:"vector_dim,omitempty"`
+	VectorCount            int                     `json:"vector_count,omitempty"`
 	Files                  map[string]ManifestFile `json:"files"`
 }
 

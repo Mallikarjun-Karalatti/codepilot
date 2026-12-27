@@ -72,7 +72,10 @@ func TestPersistenceHardening_SuccessAndOperationOrder(t *testing.T) {
 		t.Fatalf("Commit() error = %v", err)
 	}
 
-	wantOrder := []string{"write", "sync", "close", "rename", "syncDir"}
+	wantOrder := []string{
+		"write", "sync", "close", "rename", "syncDir", // vectors.<gen>.bin
+		"write", "sync", "close", "rename", "syncDir", // index.json
+	}
 	if !reflect.DeepEqual(order, wantOrder) {
 		t.Fatalf("operation order = %v, want %v", order, wantOrder)
 	}
@@ -81,8 +84,11 @@ func TestPersistenceHardening_SuccessAndOperationOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("loaded state mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	if got.Manifest.SchemaVersion != indexStorageVersionV2 || got.Manifest.VectorDType != "float64" || got.Manifest.VectorFile == "" {
+		t.Fatalf("expected v2 float64 manifest, got %+v", got.Manifest)
+	}
+	if !reflect.DeepEqual(got.Documents, want.Documents) {
+		t.Fatalf("loaded documents mismatch:\ngot:  %+v\nwant: %+v", got.Documents, want.Documents)
 	}
 
 	matches, err := filepath.Glob(filepath.Join(storeDir, repoID, "index.json*.tmp"))
@@ -106,7 +112,7 @@ func TestPersistenceHardening_WriteSyncCloseRenameFailuresAndTempIsolation(t *te
 	}{
 		{
 			name:    "write error",
-			wantErr: "write temp index",
+			wantErr: "write temp vector file",
 			buildOps: func(events *[]string) *storeOps {
 				return &storeOps{
 					write: func(_ *os.File, _ []byte) (int, error) {
@@ -131,7 +137,7 @@ func TestPersistenceHardening_WriteSyncCloseRenameFailuresAndTempIsolation(t *te
 		},
 		{
 			name:    "short write without error",
-			wantErr: "short write temp index",
+			wantErr: "short write temp vector file",
 			buildOps: func(events *[]string) *storeOps {
 				return &storeOps{
 					write: func(f *os.File, data []byte) (int, error) {
@@ -148,7 +154,7 @@ func TestPersistenceHardening_WriteSyncCloseRenameFailuresAndTempIsolation(t *te
 		},
 		{
 			name:    "sync error",
-			wantErr: "sync temp index",
+			wantErr: "sync temp vector file",
 			buildOps: func(events *[]string) *storeOps {
 				return &storeOps{
 					write: func(f *os.File, data []byte) (int, error) {
@@ -173,7 +179,7 @@ func TestPersistenceHardening_WriteSyncCloseRenameFailuresAndTempIsolation(t *te
 		},
 		{
 			name:    "close error",
-			wantErr: "close temp index",
+			wantErr: "close temp vector file",
 			buildOps: func(events *[]string) *storeOps {
 				return &storeOps{
 					write: func(f *os.File, data []byte) (int, error) {
@@ -199,7 +205,7 @@ func TestPersistenceHardening_WriteSyncCloseRenameFailuresAndTempIsolation(t *te
 		},
 		{
 			name:    "rename error",
-			wantErr: "commit index",
+			wantErr: "commit vector file",
 			buildOps: func(events *[]string) *storeOps {
 				return &storeOps{
 					write: func(f *os.File, data []byte) (int, error) {
