@@ -14,8 +14,13 @@ import (
 // BenchmarkIncrementalVsFullIndexing measures and quantifies the work avoided
 // by the incremental indexer compared to a full re-indexing run.
 func BenchmarkIncrementalVsFullIndexing(b *testing.B) {
+	runIncrementalWorkAvoidanceCheck(b)
+}
+
+func runIncrementalWorkAvoidanceCheck(t testing.TB) {
+	t.Helper()
 	ctx := context.Background()
-	rootDir := b.TempDir()
+	rootDir := t.TempDir()
 
 	// Generate 10 sample source files with structs, methods, and functions.
 	for i := 1; i <= 10; i++ {
@@ -35,14 +40,14 @@ func Helper%02d() string {
 }
 `, i, i, i)
 		if err := os.WriteFile(filename, []byte(content), 0o600); err != nil {
-			b.Fatalf("failed to create source file: %v", err)
+			t.Fatalf("failed to create source file: %v", err)
 		}
 	}
 
-	storeDir := b.TempDir()
+	storeDir := t.TempDir()
 	store, err := indexer.NewFilesystemIndexStore(storeDir)
 	if err != nil {
-		b.Fatalf("NewFilesystemIndexStore() error = %v", err)
+		t.Fatalf("NewFilesystemIndexStore() error = %v", err)
 	}
 
 	embedder := &testEmbedderWithTracking{}
@@ -59,25 +64,25 @@ func Helper%02d() string {
 	start := time.Now()
 	initialIndex, err := idx.Index(ctx, rootDir)
 	if err != nil {
-		b.Fatalf("initial Index() error = %v", err)
+		t.Fatalf("initial Index() error = %v", err)
 	}
 	initialDuration := time.Since(start)
 
 	totalFiles := initialIndex.Stats.FilesScanned
 	totalChunks := initialIndex.Stats.ChunksEmbedded
 
-	b.Logf("[Initial Index] Files: %d, Chunks Embedded: %d, Time: %v", totalFiles, totalChunks, initialDuration)
+	t.Logf("[Initial Index] Files: %d, Chunks Embedded: %d, Time: %v", totalFiles, totalChunks, initialDuration)
 
 	// 2. Incremental Run with NO modifications (Zero-Work Fast-Path)
 	embedder.reset()
 	start = time.Now()
 	zeroWorkIndex, err := idx.Index(ctx, rootDir)
 	if err != nil {
-		b.Fatalf("zero-work Index() error = %v", err)
+		t.Fatalf("zero-work Index() error = %v", err)
 	}
 	zeroWorkDuration := time.Since(start)
 
-	b.Logf("[Zero-Work Index] Files Unchanged: %d, Chunks Embedded: %d, Chunks Kept: %d, Time: %v",
+	t.Logf("[Zero-Work Index] Files Unchanged: %d, Chunks Embedded: %d, Chunks Kept: %d, Time: %v",
 		zeroWorkIndex.Stats.FilesUnchanged,
 		zeroWorkIndex.Stats.ChunksEmbedded,
 		zeroWorkIndex.Stats.ChunksKept,
@@ -85,10 +90,10 @@ func Helper%02d() string {
 	)
 
 	if zeroWorkIndex.Stats.ChunksEmbedded != 0 {
-		b.Fatalf("expected 0 chunks embedded on unchanged run, got %d", zeroWorkIndex.Stats.ChunksEmbedded)
+		t.Fatalf("expected 0 chunks embedded on unchanged run, got %d", zeroWorkIndex.Stats.ChunksEmbedded)
 	}
 	if zeroWorkIndex.Stats.ChunksKept != totalChunks {
-		b.Fatalf("expected all %d chunks to be kept, got %d", totalChunks, zeroWorkIndex.Stats.ChunksKept)
+		t.Fatalf("expected all %d chunks to be kept, got %d", totalChunks, zeroWorkIndex.Stats.ChunksKept)
 	}
 
 	// 3. Mutate exactly 1 file out of 10
@@ -110,19 +115,19 @@ func Helper01() string {
 }
 `
 	if err := os.WriteFile(modFile, []byte(newContent), 0o600); err != nil {
-		b.Fatalf("failed to update service_01.go: %v", err)
+		t.Fatalf("failed to update service_01.go: %v", err)
 	}
 
 	embedder.reset()
 	start = time.Now()
 	oneModIndex, err := idx.Index(ctx, rootDir)
 	if err != nil {
-		b.Fatalf("one-modification Index() error = %v", err)
+		t.Fatalf("one-modification Index() error = %v", err)
 	}
 	oneModDuration := time.Since(start)
 
 	workAvoidedPercent := float64(oneModIndex.Stats.ChunksKept) / float64(len(oneModIndex.Chunks)) * 100.0
-	b.Logf("[1 File Mutated] Files Modified: %d, Chunks Embedded: %d, Chunks Kept: %d, Work Avoided: %.1f%%, Time: %v",
+	t.Logf("[1 File Mutated] Files Modified: %d, Chunks Embedded: %d, Chunks Kept: %d, Work Avoided: %.1f%%, Time: %v",
 		oneModIndex.Stats.FilesModified,
 		oneModIndex.Stats.ChunksEmbedded,
 		oneModIndex.Stats.ChunksKept,
@@ -131,21 +136,20 @@ func Helper01() string {
 	)
 
 	if oneModIndex.Stats.FilesModified != 1 {
-		b.Errorf("expected 1 file modified, got %d", oneModIndex.Stats.FilesModified)
+		t.Errorf("expected 1 file modified, got %d", oneModIndex.Stats.FilesModified)
 	}
 	if oneModIndex.Stats.FilesUnchanged != 9 {
-		b.Errorf("expected 9 files unchanged, got %d", oneModIndex.Stats.FilesUnchanged)
+		t.Errorf("expected 9 files unchanged, got %d", oneModIndex.Stats.FilesUnchanged)
 	}
 	// service_01.go had 3 chunks, now has 4 chunks. 9 other files have 3 chunks each = 27 kept chunks.
 	if oneModIndex.Stats.ChunksKept != 27 {
-		b.Errorf("expected 27 chunks kept, got %d", oneModIndex.Stats.ChunksKept)
+		t.Errorf("expected 27 chunks kept, got %d", oneModIndex.Stats.ChunksKept)
 	}
 	if oneModIndex.Stats.ChunksEmbedded != 4 {
-		b.Errorf("expected 4 chunks embedded, got %d", oneModIndex.Stats.ChunksEmbedded)
+		t.Errorf("expected 4 chunks embedded, got %d", oneModIndex.Stats.ChunksEmbedded)
 	}
 }
 
 func TestIncrementalWorkAvoidance(t *testing.T) {
-	// Re-run the validation logic as a standard test for CI verification
-	BenchmarkIncrementalVsFullIndexing(&testing.B{})
+	runIncrementalWorkAvoidanceCheck(t)
 }

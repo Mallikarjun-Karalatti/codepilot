@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -52,10 +53,45 @@ type FileHasher interface {
 	HashFile(ctx context.Context, fullPath string) (string, error)
 }
 
-// SHA256FileHasher computes hex-encoded SHA-256 digests from disk.
+// BytesHasher is an optional interface implemented by FileHasher values that
+// can hash already-read file contents without re-reading from disk.
+// Implementing BytesHasher allows IncrementalIndexer to read each file once and
+// guarantee that the stored digest, metadata, and parsed chunks all derive from
+// the exact same captured bytes.
+//
+// Contract:
+//   - HashBytes must return a lowercase, 64-character hexadecimal SHA-256 digest.
+//   - Implementations must be safe for concurrent calls from multiple goroutines.
+type BytesHasher interface {
+	FileHasher
+	HashBytes(data []byte) string
+}
+
+// SHA256FileHasher computes hex-encoded SHA-256 digests.
 type SHA256FileHasher struct{}
 
+// HashBytes computes the hex-encoded SHA-256 digest of already-read bytes.
+func (h *SHA256FileHasher) HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr contextReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
 func (h *SHA256FileHasher) HashFile(ctx context.Context, fullPath string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	file, err := os.Open(fullPath)
 	if err != nil {
 		return "", err
@@ -63,7 +99,10 @@ func (h *SHA256FileHasher) HashFile(ctx context.Context, fullPath string) (strin
 	defer file.Close()
 
 	hasher := sha256.New()
-	if _, err := io.Copy(hasher, file); err != nil {
+	if _, err := io.Copy(hasher, contextReader{ctx: ctx, r: file}); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
 		return "", fmt.Errorf("read %q for hashing: %w", fullPath, err)
 	}
 	return hex.EncodeToString(hasher.Sum(nil)), nil
@@ -89,6 +128,9 @@ func (d *ChangeDetector) Detect(
 	if d.Hasher == nil {
 		return nil, fmt.Errorf("file hasher must not be nil")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	if prevManifest != nil && prevManifest.RepositoryID != "" && repoID != "" && prevManifest.RepositoryID != repoID {
 		return nil, fmt.Errorf("repository id mismatch: previous %q, current %q", prevManifest.RepositoryID, repoID)
@@ -103,7 +145,7 @@ func (d *ChangeDetector) Detect(
 	}
 
 	// Case 1: No previous manifest -> Clean-slate initial index (FullReindex: false)
-	if prevManifest == nil || len(prevManifest.Files) == 0 {
+	if prevManifest == nil {
 		for _, snap := range snapshots {
 			changeSet.Added = append(changeSet.Added, snap.Path)
 		}
@@ -111,15 +153,12 @@ func (d *ChangeDetector) Detect(
 		return changeSet, nil
 	}
 
-	seenOnDisk := make(map[string]struct{}, len(snapshots))
-	for _, snap := range snapshots {
-		seenOnDisk[snap.Path] = struct{}{}
-	}
-
 	// Case 2: Config fingerprint mismatch -> Full re-index triggered
 	if prevManifest.IndexConfigFingerprint != currentConfigFingerprint {
+		seenOnDisk := make(map[string]struct{}, len(snapshots))
 		changeSet.FullReindex = true
 		for _, snap := range snapshots {
+			seenOnDisk[snap.Path] = struct{}{}
 			if _, existed := prevManifest.Files[snap.Path]; existed {
 				changeSet.Modified = append(changeSet.Modified, snap.Path)
 			} else {
@@ -137,8 +176,24 @@ func (d *ChangeDetector) Detect(
 		return changeSet, nil
 	}
 
+	if len(prevManifest.Files) == 0 {
+		for _, snap := range snapshots {
+			changeSet.Added = append(changeSet.Added, snap.Path)
+		}
+		sort.Strings(changeSet.Added)
+		return changeSet, nil
+	}
+
+	seenOnDisk := make(map[string]struct{}, len(snapshots))
+	for _, snap := range snapshots {
+		seenOnDisk[snap.Path] = struct{}{}
+	}
+
 	// Case 3: Incremental comparison
 	for _, snap := range snapshots {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		manifestFile, exists := prevManifest.Files[snap.Path]
 
 		if !exists {
@@ -160,7 +215,7 @@ func (d *ChangeDetector) Detect(
 
 		currentHash, err := d.Hasher.HashFile(ctx, fullPath)
 		if err != nil {
-			if os.IsNotExist(err) {
+			if errors.Is(err, os.ErrNotExist) {
 				// File vanished during traversal
 				changeSet.Deleted = append(changeSet.Deleted, snap.Path)
 				continue

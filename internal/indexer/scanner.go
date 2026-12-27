@@ -2,6 +2,7 @@ package indexer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -34,6 +35,9 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 	if s == nil {
 		return nil, fmt.Errorf("repository scanner must not be nil")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	cleanRoot := filepath.Clean(rootDir)
 	info, err := os.Stat(cleanRoot)
@@ -43,16 +47,32 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 	if !info.IsDir() {
 		return nil, fmt.Errorf("repository root %q is not a directory", rootDir)
 	}
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root %q: %w", rootDir, err)
+	}
+	defer rootFS.Close()
 
-	excludedDirs := make(map[string]struct{}, len(s.Options.ExcludedDirectories))
+	excludedNames := make(map[string]struct{}, len(s.Options.ExcludedDirectories)+1)
+	excludedPaths := make(map[string]struct{})
 	for _, dir := range s.Options.ExcludedDirectories {
-		trimmed := strings.Trim(dir, "/\\")
-		if trimmed != "" {
-			excludedDirs[trimmed] = struct{}{}
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.ToSlash(filepath.Clean(trimmed))
+		clean = strings.Trim(clean, "/")
+		if clean == "" || clean == "." {
+			continue
+		}
+		if strings.Contains(clean, "/") {
+			excludedPaths[clean] = struct{}{}
+		} else {
+			excludedNames[clean] = struct{}{}
 		}
 	}
 	// .git is unconditionally excluded regardless of user options
-	excludedDirs[".git"] = struct{}{}
+	excludedNames[".git"] = struct{}{}
 
 	var snapshots []FileSnapshot
 
@@ -71,9 +91,17 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 			if path == cleanRoot {
 				return nil
 			}
-			name := d.Name()
-			if _, excluded := excludedDirs[name]; excluded {
+			if _, excluded := excludedNames[d.Name()]; excluded {
 				return filepath.SkipDir
+			}
+			if len(excludedPaths) > 0 {
+				relDir, err := filepath.Rel(cleanRoot, path)
+				if err != nil {
+					return fmt.Errorf("rel path for %q: %w", path, err)
+				}
+				if _, excluded := excludedPaths[filepath.ToSlash(relDir)]; excluded {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -94,13 +122,23 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 		}
 		normalizedPath := filepath.ToSlash(relPath)
 
-		fileInfo, err := d.Info()
+		// Stat through os.OpenRoot so escaping symlinks are rejected and
+		// non-regular files (FIFOs, devices, sockets, directories) are skipped
+		// without calling open(2).
+		fileInfo, err := rootFS.Stat(filepath.FromSlash(normalizedPath))
 		if err != nil {
-			if os.IsNotExist(err) {
-				// File deleted during traversal; skip gracefully
+			if errors.Is(err, os.ErrNotExist) {
+				// File (or symlink target) deleted during traversal; skip gracefully.
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 && isPathEscapeError(err) {
+				// Symlink resolves outside the repository root; exclude it.
 				return nil
 			}
 			return fmt.Errorf("file info for %q: %w", path, err)
+		}
+		if !fileInfo.Mode().IsRegular() {
+			return nil
 		}
 
 		snapshots = append(snapshots, FileSnapshot{
@@ -121,4 +159,8 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 	})
 
 	return snapshots, nil
+}
+
+func isPathEscapeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
 }

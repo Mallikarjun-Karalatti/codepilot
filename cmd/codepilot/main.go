@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"codepilot/internal/agent"
@@ -19,7 +24,9 @@ import (
 )
 
 func main() {
-	if err := runCLI(context.Background(), os.Args[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runCLI(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -172,7 +179,7 @@ func runAsk(ctx context.Context, root, question string, verbose bool) error {
 	if err != nil {
 		return err
 	}
-	answer, err := assistant.Ask(question)
+	answer, err := assistant.AskContext(ctx, question)
 	if err != nil {
 		return err
 	}
@@ -358,10 +365,158 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 	}
 
 	tools := agent.NewCodePilotTools(repo)
+	tools.Metrics = telemetry.NewRuntimeMetrics(0)
+	if port == "" {
+		port = "8080"
+	}
+	handler := newUIHandler(root, repo, tools, "127.0.0.1", port)
+	addr := net.JoinHostPort("127.0.0.1", port)
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("CodePilot Observability Console listening on http://%s for %s\n", addr, root)
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	}
+}
+
+func sanitizeRepositoryID(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "repository"
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) || strings.ContainsAny(base, `/\`) {
+		return "repository"
+	}
+	return base
+}
+
+func buildStatsPayload(root string, repo *retrieval.IndexedRepository, metrics *telemetry.RuntimeMetrics) map[string]any {
+	snap := metrics.Snapshot()
+	var filesScanned, chunksEmbedded, filesUnchanged *int
+	var indexingTimeMs *float64
+	var filesIndexed, chunksTotal *int
+	if repo != nil {
+		fi := len(repo.Manifest.Files)
+		ct := len(repo.Chunks)
+		filesIndexed = &fi
+		chunksTotal = &ct
+		if repo.Stats.FilesScanned > 0 {
+			fs := repo.Stats.FilesScanned
+			ce := repo.Stats.ChunksEmbedded
+			fu := repo.Stats.FilesUnchanged
+			filesScanned = &fs
+			chunksEmbedded = &ce
+			filesUnchanged = &fu
+			if repo.Metrics.TotalDuration > 0 {
+				ms := float64(repo.Metrics.TotalDuration) / float64(time.Millisecond)
+				indexingTimeMs = &ms
+			}
+		}
+	}
+	return map[string]any{
+		"repositoryId":   sanitizeRepositoryID(root),
+		"filesScanned":   filesScanned,
+		"chunksEmbedded": chunksEmbedded,
+		"filesUnchanged": filesUnchanged,
+		"filesIndexed":   filesIndexed,
+		"chunksTotal":    chunksTotal,
+		"indexingTimeMs": indexingTimeMs,
+		"indexSizeBytes": nil,
+		"sampleCount":    snap.Retrieval.SampleCount,
+		"p50LatencyMs":   snap.Retrieval.P50LatencyMs,
+		"p95LatencyMs":   snap.Retrieval.P95LatencyMs,
+		"p99LatencyMs":   snap.Retrieval.P99LatencyMs,
+		"requests":       snap.Requests,
+		"retrieval":      snap.Retrieval,
+		"agent":          snap.Agent,
+		"tools":          snap.Tools,
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func httpMetricsMiddleware(next http.Handler, metrics *telemetry.RuntimeMetrics) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/stats" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		d := time.Since(start)
+		metrics.RecordHTTPRequest(d, rec.status)
+		if r.URL.Path == "/api/retrieve" {
+			metrics.RecordRetrievalRequest(d, rec.status)
+		}
+	})
+}
+
+func newUIHandler(root string, repo *retrieval.IndexedRepository, tools *agent.CodePilotTools, bindHost, bindPort string) http.Handler {
+	var metrics *telemetry.RuntimeMetrics
+	if tools != nil && tools.Metrics != nil {
+		metrics = tools.Metrics
+	} else {
+		metrics = telemetry.NewRuntimeMetrics(0)
+		if tools != nil {
+			tools.Metrics = metrics
+		}
+	}
 	mux := http.NewServeMux()
 
 	// API: Workspace file & symbol tree
 	mux.HandleFunc("/api/workspace", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		type fileInfo struct {
 			Path        string              `json:"path"`
 			SymbolCount int                 `json:"symbolCount"`
@@ -381,32 +536,42 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 		}
 		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"files": files})
+		if err := json.NewEncoder(w).Encode(map[string]any{"files": files}); err != nil {
+			fmt.Fprintf(os.Stderr, "workspace encode error: %v\n", err)
+		}
 	})
 
 	// API: Stats
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"repositoryId":   root,
-			"filesScanned":   repo.Stats.FilesScanned,
-			"chunksEmbedded": repo.Stats.ChunksEmbedded,
-			"p50LatencyMs":   2.01,
-			"p99LatencyMs":   2.25,
-		})
+		if err := json.NewEncoder(w).Encode(buildStatsPayload(root, repo, metrics)); err != nil {
+			fmt.Fprintf(os.Stderr, "stats encode error: %v\n", err)
+		}
 	})
 
 	// API: Retrieval
 	mux.HandleFunc("/api/retrieve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		q := r.URL.Query().Get("q")
 		kStr := r.URL.Query().Get("k")
 		k := 5
 		if n, err := strconv.Atoi(kStr); err == nil && n > 0 {
 			k = n
 		}
+		if k > 25 {
+			k = 25
+		}
 		res, err := tools.SearchCode(q, k)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "retrieve error: %v\n", err)
+			http.Error(w, "retrieval failed", http.StatusInternalServerError)
 			return
 		}
 		type searchChunk struct {
@@ -421,8 +586,8 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 		type searchResultItem struct {
 			Chunk         searchChunk `json:"chunk"`
 			CombinedScore float64     `json:"combinedScore"`
-			SemanticScore float64     `json:"semanticScore"`
-			LexicalScore  float64     `json:"lexicalScore"`
+			SemanticScore *float64    `json:"semanticScore"`
+			LexicalScore  *float64    `json:"lexicalScore"`
 		}
 		items := make([]searchResultItem, len(res))
 		for i, c := range res {
@@ -437,12 +602,14 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 					Text:       c.Text,
 				},
 				CombinedScore: c.Score,
-				SemanticScore: c.Score,
-				LexicalScore:  c.Score * 500,
+				SemanticScore: nil,
+				LexicalScore:  nil,
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"results": items})
+		if err := json.NewEncoder(w).Encode(map[string]any{"results": items}); err != nil {
+			fmt.Fprintf(os.Stderr, "retrieve encode error: %v\n", err)
+		}
 	})
 
 	// Serve web/dist directory
@@ -468,14 +635,116 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 		})
 	}
 
-	if port == "" {
-		port = "8080"
-	}
-	server := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
-	}
+	return browserSecurityMiddleware(httpMetricsMiddleware(mux, metrics), bindHost, bindPort)
+}
 
-	fmt.Printf("CodePilot Observability Console listening on http://localhost:%s for %s\n", port, root)
-	return server.ListenAndServe()
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func allowedHostSet(bindHost string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	h := strings.ToLower(strings.TrimSpace(bindHost))
+	if h == "" || isLoopbackHost(h) {
+		allowed["127.0.0.1"] = struct{}{}
+		allowed["localhost"] = struct{}{}
+		allowed["::1"] = struct{}{}
+		return allowed
+	}
+	if h != "0.0.0.0" && h != "::" {
+		allowed[h] = struct{}{}
+	}
+	return allowed
+}
+
+func parseHostAndPort(rawHost, defaultPort string) (host, port string, ok bool) {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\?#@ \t\r\n") {
+		return "", "", false
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if h == "" || p == "" {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		if net.ParseIP(inner) == nil {
+			return "", "", false
+		}
+		return strings.ToLower(inner), defaultPort, true
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", "", false
+	}
+	return strings.ToLower(trimmed), defaultPort, true
+}
+
+func isAllowedHostHeader(rawHost string, allowed map[string]struct{}, bindPort string) bool {
+	if rawHost == "" || bindPort == "" {
+		return false
+	}
+	h, p, ok := parseHostAndPort(rawHost, "80")
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func isAllowedOriginHeader(rawOrigin string, allowed map[string]struct{}, bindPort string) bool {
+	trimmed := strings.TrimSpace(rawOrigin)
+	if trimmed == "" {
+		return true
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+		return false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	defaultPort := "80"
+	if u.Scheme == "https" {
+		defaultPort = "443"
+	}
+	h, p, ok := parseHostAndPort(u.Host, defaultPort)
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func browserSecurityMiddleware(next http.Handler, bindHost, bindPort string) http.Handler {
+	allowed := allowedHostSet(bindHost)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHostHeader(r.Host, allowed, bindPort) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if !isAllowedOriginHeader(r.Header.Get("Origin"), allowed, bindPort) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

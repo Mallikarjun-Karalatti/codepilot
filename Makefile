@@ -1,4 +1,4 @@
-.PHONY: all build build-cli build-server test test-race bench ui ui-build clean help
+.PHONY: all build build-cli build-server test test-race cover vet fmt-check bench ui ui-build clean help
 
 BIN_DIR := bin
 CLI_BIN := $(BIN_DIR)/codepilot
@@ -21,6 +21,20 @@ test:
 
 test-race:
 	go test -race -v ./internal/... ./test/benchmarks/...
+
+cover:
+	go test -race -cover ./internal/... ./test/benchmarks/...
+
+vet:
+	go vet ./...
+
+fmt-check:
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "Unformatted Go files:"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
 
 bench:
 	go test -v -run 'Benchmark|Scale' ./test/benchmarks/...

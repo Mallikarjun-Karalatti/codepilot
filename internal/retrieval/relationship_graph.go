@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +13,8 @@ import (
 
 	"codepilot/internal/indexer"
 )
+
+const maxGraphSourceFileBytes = 8 * 1024 * 1024
 
 const RelationshipCalls = "calls"
 const RelationshipHasMethod = "has_method"
@@ -88,11 +91,32 @@ func BuildCodeRelationshipGraph(root string, chunks []CodeChunk) (*CodeRelations
 		fileNames = append(fileNames, fileName)
 	}
 	sort.Strings(fileNames)
+
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root %q for relationship graph: %w", root, err)
+	}
+	defer rootFS.Close()
+
 	for _, sourceFile := range fileNames {
-		path := filepath.Join(root, filepath.FromSlash(sourceFile))
-		source, err := os.ReadFile(path)
+		if sourceFile == "" || strings.ContainsRune(sourceFile, '\x00') || strings.ContainsRune(sourceFile, '\\') || filepath.IsAbs(sourceFile) {
+			return nil, fmt.Errorf("invalid source file path %q for relationship graph", sourceFile)
+		}
+		cleanRel := filepath.ToSlash(filepath.Clean(sourceFile))
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+			return nil, fmt.Errorf("source file path %q escapes repository root", sourceFile)
+		}
+		f, err := rootFS.Open(filepath.FromSlash(cleanRel))
 		if err != nil {
 			return nil, fmt.Errorf("read source file %q for relationship graph: %w", sourceFile, err)
+		}
+		source, readErr := io.ReadAll(io.LimitReader(f, maxGraphSourceFileBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read source file %q for relationship graph: %w", sourceFile, readErr)
+		}
+		if len(source) > maxGraphSourceFileBytes {
+			return nil, fmt.Errorf("source file %q exceeds maximum size of %d bytes", sourceFile, maxGraphSourceFileBytes)
 		}
 		file, err := parser.ParseFile(token.NewFileSet(), sourceFile, source, 0)
 		if err != nil {

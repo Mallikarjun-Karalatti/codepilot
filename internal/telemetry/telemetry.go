@@ -58,10 +58,10 @@ func (m IndexMetrics) String() string {
 
 // QueryMetrics captures telemetry across the retrieval, context assembly, and LLM generation phases.
 type QueryMetrics struct {
-	StartTime         time.Time     `json:"start_time"`
-	TotalDuration     time.Duration `json:"total_duration_ms"`
-	RetrievalDuration time.Duration `json:"retrieval_duration_ms"`
-	AssemblyDuration  time.Duration `json:"assembly_duration_ms"`
+	StartTime          time.Time     `json:"start_time"`
+	TotalDuration      time.Duration `json:"total_duration_ms"`
+	RetrievalDuration  time.Duration `json:"retrieval_duration_ms"`
+	AssemblyDuration   time.Duration `json:"assembly_duration_ms"`
 	GenerationDuration time.Duration `json:"generation_duration_ms"`
 
 	CandidatesRetrieved int `json:"candidates_retrieved"`

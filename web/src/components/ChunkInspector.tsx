@@ -164,10 +164,12 @@ export const ChunkInspector: React.FC<ChunkInspectorProps> = ({ onSearch }) => {
 
                 <div style={{ display: 'flex', gap: '8px', fontSize: '11px' }}>
                   <div style={{ background: 'rgba(6, 182, 212, 0.12)', color: '#67e8f9', padding: '2px 8px', borderRadius: '4px' }}>
-                    Dense: {res.semanticScore.toFixed(3)} (rank #{res.semanticRank ?? idx+1})
+                    Dense: {res.semanticScore != null ? res.semanticScore.toFixed(3) : '—'}
+                    {res.semanticRank != null ? ` (rank #${res.semanticRank})` : ''}
                   </div>
                   <div style={{ background: 'rgba(16, 185, 129, 0.12)', color: '#6ee7b7', padding: '2px 8px', borderRadius: '4px' }}>
-                    Lexical: {res.lexicalScore.toFixed(1)} (rank #{res.lexicalRank ?? idx+1})
+                    Lexical: {res.lexicalScore != null ? res.lexicalScore.toFixed(1) : '—'}
+                    {res.lexicalRank != null ? ` (rank #${res.lexicalRank})` : ''}
                   </div>
                 </div>
               </div>

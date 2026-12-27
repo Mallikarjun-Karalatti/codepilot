@@ -13,7 +13,7 @@ func TestJSONLogger(t *testing.T) {
 	logger := NewJSONLogger(&buf)
 
 	logger.Log("test_event", map[string]any{
-		"files": 42,
+		"files":  42,
 		"status": "ok",
 	})
 
@@ -37,14 +37,14 @@ func TestJSONLogger(t *testing.T) {
 
 func TestIndexMetricsString(t *testing.T) {
 	m := IndexMetrics{
-		TotalDuration: 100 * time.Millisecond,
-		ScanDuration:  10 * time.Millisecond,
-		ParseDuration: 20 * time.Millisecond,
-		ChunkDuration: 20 * time.Millisecond,
-		EmbedDuration: 40 * time.Millisecond,
+		TotalDuration:   100 * time.Millisecond,
+		ScanDuration:    10 * time.Millisecond,
+		ParseDuration:   20 * time.Millisecond,
+		ChunkDuration:   20 * time.Millisecond,
+		EmbedDuration:   40 * time.Millisecond,
 		PersistDuration: 10 * time.Millisecond,
-		FilesScanned:  10,
-		ChunksTotal:   50,
+		FilesScanned:    10,
+		ChunksTotal:     50,
 	}
 
 	s := m.String()
