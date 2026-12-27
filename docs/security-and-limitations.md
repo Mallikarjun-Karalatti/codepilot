@@ -1,0 +1,61 @@
+# Security Boundaries & Known Limitations
+
+This document records CodePilot's enforced security boundaries and honest limitations after Gate 1, Gate 2, and Gate 3.
+
+---
+
+## HTTP Browser Security & Local-Only Operation
+- Both `codepilot-server` and `codepilot ui` bind to **`127.0.0.1`** by default.
+- `browserSecurityMiddleware` validates the `Host` header (DNS-rebinding mitigation) and `Origin` header when present (CSRF mitigation), matching the configured listener host and port. No permissive CORS headers are emitted.
+- `POST /api/agent` and `POST /api/tool` require `Content-Type: application/json`, enforce a `1 MiB` body limit, disallow unknown JSON fields, and reject trailing JSON data.
+- **No authentication** is implemented. CodePilot is designed for **local single-user operation only**.
+- Explicit operator opt-in to non-loopback or wildcard binding (`--host 0.0.0.0` / `::`) exposes source-disclosing and state-changing APIs without authentication and is **not safe on untrusted networks**.
+
+## Filesystem Confinement & Symlinks
+- `RepositoryScanner.Scan`, `readFileSnapshotInRoot` (default SHA-256 and `BytesHasher` paths), and `CodePilotTools.ReadFile` all confine file access through **`os.OpenRoot`**.
+- **In-repository symlinks** resolving inside the repository root are allowed and indexed using target metadata.
+- **Escaping symlinks** resolving outside the repository root are excluded by `Scan` and independently rejected with an error by `readFileSnapshotInRoot` / `ReadFile` if swapped after scanning (no `EvalSymlinks`-then-`os.Open` TOCTOU window).
+- **Non-regular files** (directories, FIFOs, devices, sockets) are rejected via `Stat` **before** `open(2)` (and re-verified via `file.Stat()` on the opened descriptor) so reading a FIFO cannot block.
+- `ReadFile` enforces an unconditional manifest allowlist (empty manifest authorizes zero files), sensitive-path filtering (`isSensitiveRepoPath`), and output/file/line size limits (`512 KiB` file, `500` lines, `64 KiB` output, `1 MiB` line).
+- **Known limitations:**
+  - A legacy custom `FileHasher` (without `BytesHasher`) still receives `fullPath` in `HashFile(ctx, fullPath)` and cannot guarantee the same `os.OpenRoot` confinement or single-read snapshot consistency as the default/`BytesHasher` paths.
+  - `isPathEscapeError` in `internal/indexer/scanner.go` classifies `os.Root.Stat` escape failures using Go's unexported `"escapes from parent"` error text.
+  - `readFileSnapshot` has no hard maximum byte cap when reading large valid `.go` files during indexing.
+  - Without file locking on source files, same-size/same-timestamp overwrites occurring within a single filesystem timestamp tick can evade `readFileSnapshot`'s before/after `(Size, ModTime)` check.
+
+## MCP Security & Protocol Limitations
+- Stdio framing bounds both message accumulation (`1 MiB`) and oversized-line discard (`1 MiB`), terminating the transport when an oversized line has no newline.
+- Context cancellation cannot forcibly interrupt a blocking `os.Stdin` read.
+- Repository-root errors are sanitized before returning over MCP.
+- Validated via a **real compiled `codepilot-server -mcp` subprocess and protocol-level stdio client** in G3.5; **not** externally validated with `@modelcontextprotocol/inspector`.
+
+## Agent & Prompt-Injection Hardening
+- Untrusted tool outputs and code context are wrapped in `<untrusted_tool_output>` / `<untrusted_code_context>` delimiters with case- and whitespace-insensitive closing-tag escaping.
+- `parseAgentResponse` ignores `Action:` and `Final Answer:` markers inside triple-backtick fenced code blocks.
+- Agent runs are bounded by `defaultAgentMaxSteps = 6` (`maxAgentStepsLimit = 12`), `maxAgentGoalBytes = 4096`, `maxObservationBytes = 32 KiB`, and `maxAgentRunDuration = 2m`.
+- **Limitation:** These measures harden specific delimiter and parser weaknesses; they do **not** solve prompt injection against untrusted repository content.
+
+## Index Persistence & Recovery
+- `FilesystemIndexStore` writes to `index.json.*.tmp`, calls `Sync`, `Close`, atomic `Rename`, and `syncDir`, protected by an in-process mutex and cross-process `index.lock`.
+- `IncrementalIndexer.Load()` is strictly read-only and fails closed on:
+  - `ErrCorruptedIndex` (invalid JSON, empty/`null` payload, unsupported `SchemaVersion`, dangling/duplicate chunk IDs, wrong embedding dimension, or `NaN`/`Inf` floats).
+  - `ErrIndexConfigMismatch` (manifest `IndexConfigFingerprint` does not match current `IndexConfig`).
+- Failed commits and failed full reindexes leave the previously valid `index.json` intact.
+- Stale orphaned `index.json.*.tmp` regular files older than `DefaultStaleTempAge` (`1h`) are cleaned up best-effort after a successful commit (or explicitly via `CleanupStaleTempFiles`), using `os.Lstat` so symlinks, directories, `index.json`, `index.lock`, and fresh temp files are never touched.
+- In-memory metrics reset on restart (`RuntimeMetrics` retains up to `1024` latency samples per category). Percentile thresholds (`1` / `20` / `100`) govern availability only, not statistical stability.
+
+## Go Parsing & Chunker Limitations
+- Extracts only top-level `struct`, `function`, and `method` declarations.
+- **Not extracted:** `interface` declarations, type aliases / non-struct defined types, package-level `const`/`var` blocks, `import` blocks, and comments (`parser.ParseFile` uses mode `0`).
+- **Build tags:** ignored during parsing; conflicting OS/arch declarations in the same directory are both indexed.
+- **Nested declarations:** anonymous structs, closures, and function-local `type` declarations remain inside their enclosing function/method chunk.
+- **`//line` directives:** `StartLine`/`EndLine` reflect `fset.Position(...).Line`, which honors `//line` directives and may differ from physical file lines.
+- **Empty files:** a valid `package foo` file with zero declarations succeeds (tracked with `0` chunks); a truly empty `0`-byte `.go` file fails parsing and preserves the previous valid index.
+- **Non-struct receiver methods** (e.g., `type MyInt int; func (m MyInt) String() string`): standalone `CodeChunker.Chunk()` returns an error (`parent struct not found`), while directory-mode `IncrementalIndexer.Index()` succeeds with `ParentID = 0`.
+- **Single malformed `.go` file:** fails the entire `Index()` run without committing (previous valid index is preserved).
+
+## Dependencies & CI Status
+- Go backend has zero external dependencies (`go.mod` lists `go 1.26.4` only).
+- Frontend `web/package-lock.json` is unchanged from before Gate 3; `npm ci` reported **2 pre-existing advisories (1 moderate, 1 critical)** to be investigated separately.
+- GitHub Actions workflow ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) is configured with minimal `contents: read` permissions for `main` pushes and pull requests, but has **not yet been verified via a remote GitHub Actions run**.
+- No environment variables currently override Ollama URL (`http://localhost:11434`) or model names (`qwen3-embedding`, `qwen3:8b`).
