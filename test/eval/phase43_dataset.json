@@ -1,0 +1,604 @@
+{
+  "dataset_version": "phase43-v1",
+  "frozen_before_eval": true,
+  "matching_rule": "exact (source_file, name) with slash-normalized relative paths; no name-only fallback",
+  "embedding_model": "qwen3-embedding:latest",
+  "embedding_dim": 4096,
+  "agent_model": "qwen3:8b",
+  "index_format": "schema_version=2 (float64 default)",
+  "repositories": [
+    {
+      "id": "mux",
+      "tier": "small",
+      "self_evaluation": false,
+      "url": "https://github.com/gorilla/mux.git",
+      "license": "BSD-3-Clause",
+      "commit_sha": "db9d1d0073d27a0a2d9a8c1bc52aa0af4374d265",
+      "excluded_directories": [".git", "vendor"],
+      "include_tests": false,
+      "expected_files": 6,
+      "expected_chunks": 115,
+      "queries": [
+        {
+          "id": "mux-01",
+          "category": "identifier",
+          "question": "Where is CORSMethodMiddleware defined?",
+          "expected": [{"source_file": "middleware.go", "name": "CORSMethodMiddleware"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-02",
+          "category": "identifier",
+          "question": "newRouteRegexp",
+          "expected": [{"source_file": "regexp.go", "name": "newRouteRegexp"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-03",
+          "category": "identifier",
+          "question": "Where is SetURLVars implemented?",
+          "expected": [{"source_file": "test_helpers.go", "name": "SetURLVars"}],
+          "agent_task": true
+        },
+        {
+          "id": "mux-04",
+          "category": "behavior",
+          "question": "How are URL path, host, and query variables extracted once a route matches?",
+          "expected": [
+            {"source_file": "regexp.go", "name": "setMatch"},
+            {"source_file": "regexp.go", "name": "extractVars"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-05",
+          "category": "behavior",
+          "question": "How does a router dispatch an incoming HTTP request to a matched handler or 404/405 response?",
+          "expected": [
+            {"source_file": "mux.go", "name": "ServeHTTP"},
+            {"source_file": "mux.go", "name": "Match"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-06",
+          "category": "behavior",
+          "question": "How does a route build a reverse URL from key-value parameter pairs?",
+          "expected": [{"source_file": "route.go", "name": "URL"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-07",
+          "category": "caller_callee",
+          "question": "Which helper does CORSMethodMiddleware call to collect allowed HTTP methods for a request?",
+          "expected": [
+            {"source_file": "middleware.go", "name": "CORSMethodMiddleware"},
+            {"source_file": "middleware.go", "name": "getAllMethodsForRoute"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "mux-08",
+          "category": "caller_callee",
+          "question": "What does Route.addRegexpMatcher call to compile a path, host, or query template?",
+          "expected": [
+            {"source_file": "route.go", "name": "addRegexpMatcher"},
+            {"source_file": "regexp.go", "name": "newRouteRegexp"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-09",
+          "category": "caller_callee",
+          "question": "Which function traverses nested subrouters when Router.Walk is called?",
+          "expected": [
+            {"source_file": "mux.go", "name": "Walk"},
+            {"source_file": "mux.go", "name": "walk"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-10",
+          "category": "cross_file",
+          "question": "How does Route.Match populate matched URL variables across route.go and regexp.go?",
+          "expected": [
+            {"source_file": "route.go", "name": "Match"},
+            {"source_file": "regexp.go", "name": "setMatch"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "mux-11",
+          "category": "cross_file",
+          "question": "How does Router.ServeHTTP invoke Route.Match to resolve a request?",
+          "expected": [
+            {"source_file": "mux.go", "name": "ServeHTTP"},
+            {"source_file": "mux.go", "name": "Match"},
+            {"source_file": "route.go", "name": "Match"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-12",
+          "category": "cross_file",
+          "question": "Where are middlewares attached to a Router or Route and later wrapped around the route handler?",
+          "expected": [
+            {"source_file": "middleware.go", "name": "Use"},
+            {"source_file": "route.go", "name": "GetHandlerWithMiddlewares"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-13",
+          "category": "structural",
+          "question": "What struct holds the compiled route matchers, handlers, metadata, and regexp group?",
+          "expected": [{"source_file": "route.go", "name": "Route"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-14",
+          "category": "structural",
+          "question": "What struct defines shared router configuration copied into routes and subrouters?",
+          "expected": [
+            {"source_file": "mux.go", "name": "routeConf"},
+            {"source_file": "mux.go", "name": "copyRouteConf"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "mux-15",
+          "category": "structural",
+          "question": "Which struct groups compiled host, path, and query regexps for a route?",
+          "expected": [{"source_file": "regexp.go", "name": "routeRegexpGroup"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-16",
+          "category": "ambiguous",
+          "question": "Where is Match defined for the main router?",
+          "expected": [{"source_file": "mux.go", "name": "Match"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-17",
+          "category": "ambiguous",
+          "question": "Where is Use defined on a Route rather than a Router?",
+          "expected": [{"source_file": "middleware.go", "name": "Use"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-18",
+          "category": "ambiguous",
+          "question": "How is a subrouter created?",
+          "expected": [{"source_file": "route.go", "name": "Subrouter"}],
+          "agent_task": false
+        },
+        {
+          "id": "mux-19",
+          "category": "unanswerable",
+          "question": "Where are JWT bearer tokens verified before invoking a route handler?",
+          "expected": [],
+          "agent_task": true
+        },
+        {
+          "id": "mux-20",
+          "category": "unanswerable",
+          "question": "Which function upgrades an HTTP connection to a WebSocket?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "mux-21",
+          "category": "unanswerable",
+          "question": "Where is OAuth2 callback state validated?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "mux-22",
+          "category": "unanswerable",
+          "question": "Which middleware parses GraphQL query payloads?",
+          "expected": [],
+          "agent_task": false
+        }
+      ]
+    },
+    {
+      "id": "codepilot",
+      "tier": "medium",
+      "self_evaluation": true,
+      "url": "https://github.com/Mallikarjun-Karalatti/codepilot.git",
+      "license": "unspecified (no LICENSE file in repo)",
+      "commit_sha": "50890c56ad858119f911a337ed88fd44cd2c42f5",
+      "excluded_directories": [".git", "vendor", "web", "test"],
+      "include_tests": false,
+      "expected_files": 28,
+      "expected_chunks": 318,
+      "queries": [
+        {
+          "id": "cp-01",
+          "category": "identifier",
+          "question": "Where is ReciprocalRankFusion defined?",
+          "expected": [{"source_file": "internal/retrieval/rrf_fusion.go", "name": "ReciprocalRankFusion"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-02",
+          "category": "identifier",
+          "question": "escapeUntrustedTag",
+          "expected": [{"source_file": "internal/agent/agent.go", "name": "escapeUntrustedTag"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-03",
+          "category": "identifier",
+          "question": "Where is decodeVectorFile implemented?",
+          "expected": [{"source_file": "internal/indexer/vector_file.go", "name": "decodeVectorFile"}],
+          "agent_task": true
+        },
+        {
+          "id": "cp-04",
+          "category": "behavior",
+          "question": "How does the MCP server read newline-delimited JSON-RPC frames with a bounded size?",
+          "expected": [{"source_file": "internal/agent/mcp.go", "name": "readLineBounded"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-05",
+          "category": "behavior",
+          "question": "How does the HTTP server block DNS rebinding and unexpected cross-origin browser requests?",
+          "expected": [
+            {"source_file": "cmd/codepilot-server/main.go", "name": "browserSecurityMiddleware"},
+            {"source_file": "cmd/codepilot-server/main.go", "name": "isAllowedHostHeader"},
+            {"source_file": "cmd/codepilot-server/main.go", "name": "isAllowedOriginHeader"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-06",
+          "category": "behavior",
+          "question": "How are added, modified, deleted, and unchanged files classified during incremental indexing?",
+          "expected": [{"source_file": "internal/indexer/manifest_diff.go", "name": "Detect"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-07",
+          "category": "caller_callee",
+          "question": "Which helpers does FilesystemIndexStore.commitUnlocked call to encode and validate vector generation filenames?",
+          "expected": [
+            {"source_file": "internal/indexer/index_store.go", "name": "commitUnlocked"},
+            {"source_file": "internal/indexer/vector_file.go", "name": "encodeVectorFile"},
+            {"source_file": "internal/indexer/vector_file.go", "name": "generateVectorFileName"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "cp-08",
+          "category": "caller_callee",
+          "question": "What does parseAgentResponse call to ignore markers inside triple-backtick code fences?",
+          "expected": [
+            {"source_file": "internal/agent/agent.go", "name": "parseAgentResponse"},
+            {"source_file": "internal/agent/agent.go", "name": "updateFenceState"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-09",
+          "category": "caller_callee",
+          "question": "How does HybridEvidenceRetriever.Retrieve combine semantic and lexical rankings?",
+          "expected": [
+            {"source_file": "internal/retrieval/hybrid_evidence_retriever.go", "name": "Retrieve"},
+            {"source_file": "internal/retrieval/rrf_fusion.go", "name": "ReciprocalRankFusion"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-10",
+          "category": "cross_file",
+          "question": "How does IncrementalIndexer.Index coordinate with FilesystemIndexStore to avoid re-entrant locking?",
+          "expected": [
+            {"source_file": "internal/indexer/incremental_indexer.go", "name": "Index"},
+            {"source_file": "internal/indexer/index_store.go", "name": "loadUnlocked"},
+            {"source_file": "internal/indexer/index_store.go", "name": "commitUnlocked"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "cp-11",
+          "category": "cross_file",
+          "question": "Where are repository-relative file paths validated and checked for sensitive names before tool reads?",
+          "expected": [
+            {"source_file": "internal/agent/tools.go", "name": "validateRepoRelativePath"},
+            {"source_file": "internal/agent/tools.go", "name": "isSensitiveRepoPath"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-12",
+          "category": "cross_file",
+          "question": "How are cross-file parent struct IDs resolved after parsing multiple Go files?",
+          "expected": [
+            {"source_file": "internal/indexer/code_indexer.go", "name": "resolveCrossFileParentIDs"},
+            {"source_file": "internal/indexer/incremental_indexer.go", "name": "Index"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-13",
+          "category": "structural",
+          "question": "What struct holds the manifest metadata fields for vector sidecar validation?",
+          "expected": [{"source_file": "internal/indexer/manifest_diff.go", "name": "RepositoryManifest"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-14",
+          "category": "structural",
+          "question": "What struct stores precomputed inverted lexical postings?",
+          "expected": [
+            {"source_file": "internal/retrieval/lexical_retrieval.go", "name": "LexicalIndex"},
+            {"source_file": "internal/retrieval/lexical_retrieval.go", "name": "lexicalPosting"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-15",
+          "category": "structural",
+          "question": "Which struct binds a parsed CodeChunk to its embedding vector?",
+          "expected": [{"source_file": "internal/indexer/models.go", "name": "CodeDocument"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-16",
+          "category": "ambiguous",
+          "question": "Where is buildStatsPayload implemented in the HTTP server binary?",
+          "expected": [{"source_file": "cmd/codepilot-server/main.go", "name": "buildStatsPayload"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-17",
+          "category": "ambiguous",
+          "question": "Where is the Unix exclusive file lock helper implemented?",
+          "expected": [{"source_file": "internal/indexer/file_lock_unix.go", "name": "lockFileExclusive"}],
+          "agent_task": false
+        },
+        {
+          "id": "cp-18",
+          "category": "ambiguous",
+          "question": "How is an index loaded?",
+          "expected": [
+            {"source_file": "internal/indexer/index_store.go", "name": "Load"},
+            {"source_file": "internal/indexer/incremental_indexer.go", "name": "Load"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "cp-19",
+          "category": "unanswerable",
+          "question": "Where is the Prometheus /metrics exporter registered?",
+          "expected": [],
+          "agent_task": true
+        },
+        {
+          "id": "cp-20",
+          "category": "unanswerable",
+          "question": "Which package implements the gRPC server transport?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "cp-21",
+          "category": "unanswerable",
+          "question": "Where does CodePilot reconcile Kubernetes custom resources?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "cp-22",
+          "category": "unanswerable",
+          "question": "Which handler processes Stripe webhook signatures?",
+          "expected": [],
+          "agent_task": false
+        }
+      ]
+    },
+    {
+      "id": "zap",
+      "tier": "large",
+      "self_evaluation": false,
+      "url": "https://github.com/uber-go/zap.git",
+      "license": "MIT",
+      "commit_sha": "4892335e05f14bce8a98a69a577fcf3844a42623",
+      "excluded_directories": [".git", "vendor"],
+      "include_tests": false,
+      "expected_files": 65,
+      "expected_chunks": 693,
+      "queries": [
+        {
+          "id": "zap-01",
+          "category": "identifier",
+          "question": "Where is NewSamplerWithOptions defined?",
+          "expected": [{"source_file": "zapcore/sampler.go", "name": "NewSamplerWithOptions"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-02",
+          "category": "identifier",
+          "question": "NewIncreaseLevelCore",
+          "expected": [{"source_file": "zapcore/increase_level.go", "name": "NewIncreaseLevelCore"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-03",
+          "category": "identifier",
+          "question": "Where is RegisterHooks implemented?",
+          "expected": [{"source_file": "zapcore/hook.go", "name": "RegisterHooks"}],
+          "agent_task": true
+        },
+        {
+          "id": "zap-04",
+          "category": "behavior",
+          "question": "How does zap rate-limit repeated log entries per tick interval using counters?",
+          "expected": [
+            {"source_file": "zapcore/sampler.go", "name": "IncCheckReset"},
+            {"source_file": "zapcore/sampler.go", "name": "Check"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-05",
+          "category": "behavior",
+          "question": "How are log sink URLs registered by scheme and opened for output paths?",
+          "expected": [
+            {"source_file": "sink.go", "name": "RegisterSink"},
+            {"source_file": "sink.go", "name": "newSink"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-06",
+          "category": "behavior",
+          "question": "How does zap write logs to multiple cores simultaneously?",
+          "expected": [
+            {"source_file": "zapcore/tee.go", "name": "NewTee"},
+            {"source_file": "zapcore/tee.go", "name": "Write"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-07",
+          "category": "caller_callee",
+          "question": "Which methods does Config.Build call to construct the encoder and open output sinks?",
+          "expected": [
+            {"source_file": "config.go", "name": "Build"},
+            {"source_file": "config.go", "name": "buildEncoder"},
+            {"source_file": "config.go", "name": "openSinks"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "zap-08",
+          "category": "caller_callee",
+          "question": "Which function does Config.openSinks call to open output and error paths?",
+          "expected": [
+            {"source_file": "config.go", "name": "openSinks"},
+            {"source_file": "writer.go", "name": "Open"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-09",
+          "category": "caller_callee",
+          "question": "What does Open in writer.go call to instantiate each sink path?",
+          "expected": [
+            {"source_file": "writer.go", "name": "Open"},
+            {"source_file": "writer.go", "name": "open"},
+            {"source_file": "sink.go", "name": "newSink"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-10",
+          "category": "cross_file",
+          "question": "How does Config.Build assemble a Logger using zapcore.NewCore and NewSamplerWithOptions?",
+          "expected": [
+            {"source_file": "config.go", "name": "Build"},
+            {"source_file": "config.go", "name": "buildOptions"},
+            {"source_file": "zapcore/core.go", "name": "NewCore"},
+            {"source_file": "zapcore/sampler.go", "name": "NewSamplerWithOptions"}
+          ],
+          "agent_task": true
+        },
+        {
+          "id": "zap-11",
+          "category": "cross_file",
+          "question": "How does zaptest/observer capture structured log entries into memory for assertions?",
+          "expected": [
+            {"source_file": "zaptest/observer/observer.go", "name": "New"},
+            {"source_file": "zaptest/observer/observer.go", "name": "ObservedLogs"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-12",
+          "category": "cross_file",
+          "question": "How does Logger.check create and reuse a CheckedEntry from zapcore?",
+          "expected": [
+            {"source_file": "logger.go", "name": "check"},
+            {"source_file": "zapcore/entry.go", "name": "CheckedEntry"}
+          ],
+          "agent_task": false
+        },
+        {
+          "id": "zap-13",
+          "category": "structural",
+          "question": "What struct holds the structured JSON encoder state and buffer?",
+          "expected": [{"source_file": "zapcore/json_encoder.go", "name": "jsonEncoder"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-14",
+          "category": "structural",
+          "question": "What struct wraps an Encoder, WriteSyncer, and LevelEnabler in zapcore?",
+          "expected": [{"source_file": "zapcore/core.go", "name": "ioCore"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-15",
+          "category": "structural",
+          "question": "What struct represents a buffered io.Writer wrapper around a Logger in zapio?",
+          "expected": [{"source_file": "zapio/writer.go", "name": "Writer"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-16",
+          "category": "ambiguous",
+          "question": "Where is Clone implemented for the JSON encoder?",
+          "expected": [{"source_file": "zapcore/json_encoder.go", "name": "Clone"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-17",
+          "category": "ambiguous",
+          "question": "Where is Sync implemented on lockedWriteSyncer?",
+          "expected": [{"source_file": "zapcore/write_syncer.go", "name": "Sync"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-18",
+          "category": "ambiguous",
+          "question": "How is a new Logger constructed from a zapcore.Core?",
+          "expected": [{"source_file": "logger.go", "name": "New"}],
+          "agent_task": false
+        },
+        {
+          "id": "zap-19",
+          "category": "unanswerable",
+          "question": "Where does zap ship logs directly to a PostgreSQL database?",
+          "expected": [],
+          "agent_task": true
+        },
+        {
+          "id": "zap-20",
+          "category": "unanswerable",
+          "question": "Which function publishes structured log events to Redis Streams?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "zap-21",
+          "category": "unanswerable",
+          "question": "Where are GraphQL resolver errors automatically formatted?",
+          "expected": [],
+          "agent_task": false
+        },
+        {
+          "id": "zap-22",
+          "category": "unanswerable",
+          "question": "Which package validates OAuth access tokens before writing audit logs?",
+          "expected": [],
+          "agent_task": false
+        }
+      ]
+    }
+  ]
+}
