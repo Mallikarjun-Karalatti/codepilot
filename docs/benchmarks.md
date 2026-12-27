@@ -1,6 +1,6 @@
 # Benchmarks & Methodology (G3.4 Baselines)
 
-All numbers below come from reproducible runs of [test/benchmarks/g34_benchmarks_test.go](../test/benchmarks/g34_benchmarks_test.go) on commit `91368aa`. **No production optimizations have been applied yet** — these are baseline measurements.
+All numbers below come from reproducible runs of [test/benchmarks/g34_benchmarks_test.go](../test/benchmarks/g34_benchmarks_test.go) on commit `1cae55d`. **No production optimizations have been applied yet** — these are baseline measurements.
 
 ---
 

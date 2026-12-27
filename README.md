@@ -247,4 +247,4 @@ go build -o bin/codepilot-server ./cmd/codepilot-server
 - Go chunking extracts `struct`, `function`, and `method` declarations only (no interfaces, aliases, consts/vars, or comments).
 - MCP was validated via a **real compiled `codepilot-server -mcp` subprocess and protocol-level stdio client** (not externally validated with MCP Inspector).
 
-See [docs/security-and-limitations.md](docs/security-and-limitations.md) for the complete list (note: the earlier `vite`/`semver` advisories in `web/package-lock.json` were patched in `d019b92`; `npm audit` reports `0` vulnerabilities).
+See [docs/security-and-limitations.md](docs/security-and-limitations.md) for the complete list (note: the earlier `vite`/`semver` advisories in `web/package-lock.json` were patched in `ff38441`; `npm audit` reports `0` vulnerabilities).

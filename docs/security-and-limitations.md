@@ -56,7 +56,7 @@ This document records CodePilot's enforced security boundaries and honest limita
 
 ## Dependencies & CI Status
 - Go backend has zero external dependencies (`go.mod` lists `go 1.26.4` only).
-- Frontend advisories previously reported in `web/package-lock.json` (`vite` `6.4.3` critical/moderate/low/high, `semver` `6.3.1` moderate) were patched in commit **`d019b92`** (`vite` → `6.4.6`, `semver` → `6.3.2`). `npm audit` now reports **`0` vulnerabilities**.
+- Frontend advisories previously reported in `web/package-lock.json` (`vite` `6.4.3` critical/moderate/low/high, `semver` `6.3.1` moderate) were patched in commit **`ff38441`** (`vite` → `6.4.6`, `semver` → `6.3.2`). `npm audit` now reports **`0` vulnerabilities**.
 - Observability console note: `/api/retrieve` returns `combinedScore` (actual fused RRF score) with `semanticScore: null` and `lexicalScore: null` (independent per-modality scores are not exposed by `SearchCode`), and the **Traces** tab currently displays static `mockTraces` from `web/src/mockData.ts` (there is no live trace API endpoint).
 - GitHub Actions workflow ([.github/workflows/ci.yml](../.github/workflows/ci.yml)) is configured with minimal `contents: read` permissions for `main` pushes and pull requests, but has **not yet been verified via a remote GitHub Actions run**.
 - No environment variables currently override Ollama URL (`http://localhost:11434`) or model names (`qwen3-embedding`, `qwen3:8b`).
