@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"codepilot/internal/agent"
@@ -19,7 +23,9 @@ import (
 )
 
 func main() {
-	if err := runCLI(context.Background(), os.Args[1:]); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runCLI(ctx, os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
@@ -172,7 +178,7 @@ func runAsk(ctx context.Context, root, question string, verbose bool) error {
 	if err != nil {
 		return err
 	}
-	answer, err := assistant.Ask(question)
+	answer, err := assistant.AskContext(ctx, question)
 	if err != nil {
 		return err
 	}
@@ -362,6 +368,10 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 
 	// API: Workspace file & symbol tree
 	mux.HandleFunc("/api/workspace", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		type fileInfo struct {
 			Path        string              `json:"path"`
 			SymbolCount int                 `json:"symbolCount"`
@@ -381,32 +391,48 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 		}
 		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"files": files})
+		if err := json.NewEncoder(w).Encode(map[string]any{"files": files}); err != nil {
+			fmt.Fprintf(os.Stderr, "workspace encode error: %v\n", err)
+		}
 	})
 
 	// API: Stats
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"repositoryId":   root,
 			"filesScanned":   repo.Stats.FilesScanned,
 			"chunksEmbedded": repo.Stats.ChunksEmbedded,
 			"p50LatencyMs":   2.01,
 			"p99LatencyMs":   2.25,
-		})
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "stats encode error: %v\n", err)
+		}
 	})
 
 	// API: Retrieval
 	mux.HandleFunc("/api/retrieve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		q := r.URL.Query().Get("q")
 		kStr := r.URL.Query().Get("k")
 		k := 5
 		if n, err := strconv.Atoi(kStr); err == nil && n > 0 {
 			k = n
 		}
+		if k > 25 {
+			k = 25
+		}
 		res, err := tools.SearchCode(q, k)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "retrieve error: %v\n", err)
+			http.Error(w, "retrieval failed", http.StatusInternalServerError)
 			return
 		}
 		type searchChunk struct {
@@ -442,7 +468,9 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"results": items})
+		if err := json.NewEncoder(w).Encode(map[string]any{"results": items}); err != nil {
+			fmt.Fprintf(os.Stderr, "retrieve encode error: %v\n", err)
+		}
 	})
 
 	// Serve web/dist directory
@@ -471,11 +499,32 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 	if port == "" {
 		port = "8080"
 	}
+	addr := net.JoinHostPort("127.0.0.1", port)
 	server := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
-	fmt.Printf("CodePilot Observability Console listening on http://localhost:%s for %s\n", port, root)
-	return server.ListenAndServe()
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("CodePilot Observability Console listening on http://%s for %s\n", addr, root)
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	}
 }

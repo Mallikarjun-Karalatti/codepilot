@@ -3,13 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"syscall"
 	"time"
 
 	"codepilot/internal/agent"
@@ -18,7 +22,13 @@ import (
 	"codepilot/internal/telemetry"
 )
 
+const (
+	maxHTTPRequestBodyBytes = 1 << 20
+	maxRetrieveLimit        = 25
+)
+
 func main() {
+	host := flag.String("host", "127.0.0.1", "Host interface to bind for HTTP API & Web Console")
 	port := flag.String("port", "8080", "Port to listen on for HTTP API & Web Console")
 	mcpMode := flag.Bool("mcp", false, "Run Model Context Protocol (MCP) server over stdio")
 	verbose := flag.Bool("verbose", false, "Enable verbose structured JSON logging")
@@ -30,7 +40,8 @@ func main() {
 		repoPath = args[0]
 	}
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	store, err := indexer.NewFilesystemIndexStore("")
 	if err != nil {
@@ -55,7 +66,11 @@ func main() {
 
 	state, err := idx.Load(ctx, repoPath)
 	if err != nil {
-		fmt.Printf("Index not found or invalid for %q (%v). Auto-indexing now...\n", repoPath, err)
+		if errors.Is(err, indexer.ErrCorruptedIndex) {
+			fmt.Fprintf(os.Stderr, "Persisted index for %q is corrupted: %v\n", repoPath, err)
+			os.Exit(1)
+		}
+		fmt.Printf("Index not found for %q (%v). Auto-indexing now...\n", repoPath, err)
 		state, err = idx.Index(ctx, repoPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error indexing repository: %v\n", err)
@@ -86,6 +101,10 @@ func main() {
 
 	// 1. Workspace API
 	mux.HandleFunc("/api/workspace", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		type fileInfo struct {
 			Path        string              `json:"path"`
 			SymbolCount int                 `json:"symbolCount"`
@@ -105,32 +124,48 @@ func main() {
 		}
 		sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"files": files})
+		if err := json.NewEncoder(w).Encode(map[string]any{"files": files}); err != nil {
+			fmt.Fprintf(os.Stderr, "workspace encode error: %v\n", err)
+		}
 	})
 
 	// 2. Stats API
 	mux.HandleFunc("/api/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
+		if err := json.NewEncoder(w).Encode(map[string]any{
 			"repositoryId":   repoPath,
 			"filesScanned":   repo.Stats.FilesScanned,
 			"chunksEmbedded": repo.Stats.ChunksEmbedded,
 			"p50LatencyMs":   2.01,
 			"p99LatencyMs":   2.25,
-		})
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "stats encode error: %v\n", err)
+		}
 	})
 
 	// 3. Retrieval API
 	mux.HandleFunc("/api/retrieve", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		q := r.URL.Query().Get("q")
 		kStr := r.URL.Query().Get("k")
 		k := 5
 		if n, err := strconv.Atoi(kStr); err == nil && n > 0 {
 			k = n
 		}
+		if k > maxRetrieveLimit {
+			k = maxRetrieveLimit
+		}
 		res, err := tools.SearchCode(q, k)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "retrieve error: %v\n", err)
+			http.Error(w, "retrieval failed", http.StatusInternalServerError)
 			return
 		}
 		type searchChunk struct {
@@ -166,7 +201,9 @@ func main() {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"results": items})
+		if err := json.NewEncoder(w).Encode(map[string]any{"results": items}); err != nil {
+			fmt.Fprintf(os.Stderr, "retrieve encode error: %v\n", err)
+		}
 	})
 
 	// 4. Agent Endpoint
@@ -175,11 +212,14 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBodyBytes)
 		var req struct {
 			Goal string `json:"goal"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
 		llm := agent.NewLLMClient("http://localhost:11434", "qwen3:8b")
@@ -187,11 +227,14 @@ func main() {
 		agentInstance := agent.NewCodePilotAgent(tools, llm)
 		result, err := agentInstance.Run(r.Context(), req.Goal)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "agent error: %v\n", err)
+			http.Error(w, "agent execution failed", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(result)
+		if err := json.NewEncoder(w).Encode(result); err != nil {
+			fmt.Fprintf(os.Stderr, "agent encode error: %v\n", err)
+		}
 	})
 
 	// 5. Tool Endpoint
@@ -200,21 +243,27 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBodyBytes)
 		var req struct {
 			Name string         `json:"name"`
 			Args map[string]any `json:"args"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
 		result, err := tools.ExecuteTool(req.Name, req.Args)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fmt.Fprintf(os.Stderr, "tool error (%s): %v\n", req.Name, err)
+			http.Error(w, "tool execution failed", http.StatusBadRequest)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"output": result})
+		if err := json.NewEncoder(w).Encode(map[string]any{"output": result}); err != nil {
+			fmt.Fprintf(os.Stderr, "tool encode error: %v\n", err)
+		}
 	})
 
 	// 6. Static UI Assets
@@ -240,13 +289,35 @@ func main() {
 		})
 	}
 
+	addr := net.JoinHostPort(*host, *port)
 	server := &http.Server{
-		Addr:    ":" + *port,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
-	fmt.Printf("🚀 CodePilot Server listening on http://localhost:%s for repository %s\n", *port, repoPath)
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("CodePilot Server listening on http://%s for repository %s\n", addr, repoPath)
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "Server shutdown error: %v\n", err)
+			os.Exit(1)
+		}
 	}
 }

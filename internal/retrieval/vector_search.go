@@ -2,14 +2,22 @@ package retrieval
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
 	"time"
 
 	"codepilot/internal/indexer"
+)
+
+const (
+	defaultHTTPTimeout       = 100 * time.Second
+	maxUpstreamResponseBytes = 16 * 1024 * 1024
+	maxErrorDrainBytes       = 4096
 )
 
 type Message struct {
@@ -52,9 +60,16 @@ func NewLLMClient(baseURL string, model string) *LLMClient {
 }
 
 func (client *LLMClient) Chat(messages []Message) (string, error) {
+	return client.ChatContext(context.Background(), messages)
+}
+
+func (client *LLMClient) ChatContext(ctx context.Context, messages []Message) (string, error) {
+	if client == nil {
+		return "", fmt.Errorf("LLM client must not be nil")
+	}
 	httpClient := client.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	requestBody := ChatRequest{
 		Model:    client.Model,
@@ -66,7 +81,7 @@ func (client *LLMClient) Chat(messages []Message) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req, err := http.NewRequest(http.MethodPost, client.BaseURL+"/api/chat", bytes.NewBuffer(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.BaseURL+"/api/chat", bytes.NewBuffer(data))
 	if err != nil {
 		return "", err
 	}
@@ -77,10 +92,18 @@ func (client *LLMClient) Chat(messages []Message) (string, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorDrainBytes))
 		return "", fmt.Errorf("request failed with status code: %d", resp.StatusCode)
 	}
 	var chatResp ChatResponse
-	if err := json.NewDecoder(resp.Body).Decode(&chatResp); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > maxUpstreamResponseBytes {
+		return "", fmt.Errorf("LLM response exceeds %d bytes", maxUpstreamResponseBytes)
+	}
+	if err := json.Unmarshal(body, &chatResp); err != nil {
 		return "", err
 	}
 	return chatResp.Message.Content, nil
@@ -103,14 +126,25 @@ func NewEmbeddingClient(baseURL string, model string) *EmbeddingClient {
 }
 
 func (client *EmbeddingClient) Embed(text string) ([]float64, error) {
-	emb, _, err := client.EmbedWithEvalCount(text)
+	return client.EmbedContext(context.Background(), text)
+}
+
+func (client *EmbeddingClient) EmbedContext(ctx context.Context, text string) ([]float64, error) {
+	emb, _, err := client.EmbedWithEvalCountContext(ctx, text)
 	return emb, err
 }
 
 func (client *EmbeddingClient) EmbedWithEvalCount(text string) ([]float64, *int, error) {
+	return client.EmbedWithEvalCountContext(context.Background(), text)
+}
+
+func (client *EmbeddingClient) EmbedWithEvalCountContext(ctx context.Context, text string) ([]float64, *int, error) {
+	if client == nil {
+		return nil, nil, fmt.Errorf("embedding client must not be nil")
+	}
 	httpClient := client.HTTPClient
 	if httpClient == nil {
-		httpClient = http.DefaultClient
+		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	reqBody := map[string]string{
 		"model": client.Model,
@@ -120,7 +154,7 @@ func (client *EmbeddingClient) EmbedWithEvalCount(text string) ([]float64, *int,
 	if err != nil {
 		return nil, nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, client.BaseURL+"/api/embed", bytes.NewBuffer(data))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, client.BaseURL+"/api/embed", bytes.NewBuffer(data))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -131,13 +165,21 @@ func (client *EmbeddingClient) EmbedWithEvalCount(text string) ([]float64, *int,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorDrainBytes))
 		return nil, nil, fmt.Errorf("request failed with status code: %d", resp.StatusCode)
 	}
 	var res struct {
 		Embeddings      [][]float64 `json:"embeddings"`
 		PromptEvalCount *int        `json:"prompt_eval_count"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamResponseBytes+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(body) > maxUpstreamResponseBytes {
+		return nil, nil, fmt.Errorf("embedding response exceeds %d bytes", maxUpstreamResponseBytes)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
 		return nil, nil, err
 	}
 	if len(res.Embeddings) != 1 {
