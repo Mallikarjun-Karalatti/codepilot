@@ -118,3 +118,42 @@ Separate from the G3.4 mock benchmarks above, a single live end-to-end validatio
 
 - **Evaluation finding:** `codepilot eval` **failed** the regression gate by `0.007` (`Recall@1 = 0.493 < threshold 0.500`). Exact-identifier queries scored `R@1=1.000`, `MRR=1.000`. Retrieval was intentionally not tuned against this 3-file fixture to force a pass.
 - **Takeaway:** Real `qwen3:8b` agent execution took `1m16.296s` compared to `~24.5 µs` mock orchestration overhead in G3.4, and real cold embedding took `39.188s` compared to `39ms` warm re-index — confirming that real model inference dominates end-to-end latency.
+
+---
+
+## Phase 4.2 Results — Vector Storage v2 (`float64` Default)
+
+Re-run of `BenchmarkG34_ColdVsIncrementalIndexing` and `BenchmarkG34_RealRepoColdIndex` after replacing v1 inline JSON vectors with `index.json` v2 metadata + `vectors.<32-hex>.bin` sidecars (`float64` default; `float32` explicitly selectable). Same environment (`Apple M3`, `darwin/arm64`, `go1.26.4`, mock embedder `dim=4096`, `-benchmem -benchtime=2x -count=3`).
+
+`g34_benchmarks_test.go` now measures total on-disk footprint via `measureIndexDiskBytes`: `index_MiB` sums `index.json` and all `vectors.*.bin` files, and `meta_MiB` reports `index.json` alone.
+
+### 1. Synthetic & Real-Repo Indexing (`float64` Default, `-count=3` Ranges)
+
+| Files / Chunks | Mode | Time / op | Total `index_MiB` | Metadata `meta_MiB` | Bytes / op | Allocs / op |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| 50 / 200 | `cold` | `24.6–28.3 ms` | `6.303 MiB` | `0.0528 MiB` | `14.4 MB` | `12,206–12,227` |
+| 50 / 200 | `incremental_unchanged` | `5.39–5.66 ms` | — | — | `13.7 MB` | `2,952` |
+| 50 / 200 | `incremental_1_file_modified` | `22.0–23.1 ms` | — | — | `20.5–20.6 MB` | `3,333–3,344` |
+| 200 / 800 | `cold` | `46.6–59.7 ms` | `25.21 MiB` | `0.2102 MiB` | `57.3–57.6 MB` | `47,697–47,713` |
+| 200 / 800 | `incremental_unchanged` | `20.0–21.3 ms` | — | — | `54.7 MB` | `11,145–11,147` |
+| 200 / 800 | `incremental_1_file_modified` | `54.1–56.8 ms` | — | — | `81.7–82.0 MB` | `11,981–11,992` |
+| 500 / 2,000 | `cold` | `118.0–198.0 ms` | `63.03 MiB` | `0.5276 MiB` | `143.9–144.9 MB` | `118,649–118,668` |
+| 500 / 2,000 | `incremental_unchanged` | `51.1–59.9 ms` | — | — | `137.2 MB` | `27,510–27,513` |
+| 500 / 2,000 | `incremental_1_file_modified` | `127.1–257.6 ms` | — | — | `204.9–206.0 MB` | `29,254–29,268` |
+| Real repo (`31` / `333`) | `cold` | `66.3–74.1 ms` | `10.71 MiB` | `0.3017 MiB` | `28.8 MB` | `96,884–96,891` |
+
+*Notes:*
+- Compared against the G3.4 v1 JSON baseline (`16.58 / 66.32 / 165.8 MiB` synthetic, `26.48 MiB` real repo), v2 `float64` reduces total disk size by **~2.63×** on synthetic repos and **~2.47×** on the CodePilot repository, and cuts `incremental_unchanged` / `incremental_1_file_modified` allocations by **~2.1×** and bytes/op by **~3.2–5.6×**.
+- With only `benchtime=2x`, occasional OS/fsync variance appears on the largest runs; an earlier run immediately prior to adding `measureIndexDiskBytes` recorded `100.9–123.4 ms` (`500/cold`), `126.5–134.5 ms` (`500/incremental_1_file_modified`), and `28.2–31.1 ms` (`RealRepoColdIndex`) with matching `meta_MiB`, `B/op`, and `allocs/op`.
+
+### 2. Real Ollama `float32` vs `float64` Comparison
+
+Evaluated against `test/fixtures/sample-project` (`15` docs, `dim=4096`, cached identical live `qwen3-embedding:latest` query vectors across all `30` queries: `25` positive, `5` negative):
+
+- `max |1 - cos(v64, v32)| = 3.886e-15`
+- `max |cos64(i, j) - cos32(i, j)| (105 pairs) = 9.810e-10`
+- `float64`: `R@1=0.493`, `R@3=0.927`, `R@5=0.973`, `MRR=0.913`, `NegativeAvgScore=0.032`
+- `float32`: `R@1=0.493`, `R@3=0.927`, `R@5=0.973`, `MRR=0.913`, `NegativeAvgScore=0.032`
+- **Per-query ranking diffs across 30 queries:** `0` (all 8 category breakdowns identical)
+
+**Limitation:** Because this fixture is small (`15` docs / `30` queries) and `R@1=0.493` remains below the `0.500` threshold for both dtypes, **`float64` remains the default** storage dtype while `float32` (`16 KiB`/chunk at `dim=4096`) is supported as an explicit option.
