@@ -722,6 +722,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			}
 			meta.SHA256 = digest
 		}
+		meta.ModTime = meta.ModTime.UTC().Round(0)
 		files[path] = meta
 	}
 
@@ -743,7 +744,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		SchemaVersion:          indexSchemaVersion,
 		RepositoryID:           repoID,
 		IndexConfigFingerprint: fingerprint,
-		GeneratedAt:            time.Now().UTC(),
+		GeneratedAt:            time.Now().UTC().Round(0),
 		ExcludedDirectories:    idx.Config.normalizedExcluded(),
 		IncludeTests:           idx.Config.IncludeTests,
 		Files:                  files,
