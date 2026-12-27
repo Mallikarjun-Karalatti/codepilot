@@ -21,6 +21,8 @@ type codeSourceFile struct {
 	name   string
 	dir    string
 	source string
+	fset   *token.FileSet
+	file   *ast.File
 }
 
 func (indexer *CodeIndexer) IndexRepository(root string) (*CodeSearchEngine, error) {
@@ -67,7 +69,8 @@ func (indexer *CodeIndexer) IndexRepository(root string) (*CodeSearchEngine, err
 		dir := filepath.ToSlash(filepath.Dir(relativePath))
 		source := string(sourceBytes)
 
-		file, err := parser.ParseFile(token.NewFileSet(), relativePath, source, 0)
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, relativePath, source, 0)
 		if err != nil {
 			return nil, fmt.Errorf("parse source file %q: %w", relativePath, err)
 		}
@@ -93,6 +96,8 @@ func (indexer *CodeIndexer) IndexRepository(root string) (*CodeSearchEngine, err
 			name:   relativePath,
 			dir:    dir,
 			source: source,
+			fset:   fset,
+			file:   file,
 		})
 	}
 
@@ -102,7 +107,7 @@ func (indexer *CodeIndexer) IndexRepository(root string) (*CodeSearchEngine, err
 	}
 	chunks := make([]CodeChunk, 0)
 	for _, file := range files {
-		fileChunks, err := chunker.chunk(file.name, file.source, structNamesByDir[file.dir])
+		fileChunks, err := chunker.chunkParsedFile(file.name, file.source, file.fset, file.file, structNamesByDir[file.dir])
 		if err != nil {
 			return nil, fmt.Errorf("chunk source file %q: %w", file.name, err)
 		}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 const (
 	indexSchemaVersion = 1
 	chunkerVersion     = "go-ast-v1"
+	maxParseWorkers    = 16
+	maxEmbedWorkers    = 32
 )
 
 // IndexConfig is the indexing configuration encoded by IndexConfigFingerprint.
@@ -42,29 +45,33 @@ func DefaultIndexConfig() IndexConfig {
 	}
 }
 
-// EffectiveEmbedWorkers returns a validated, positive concurrency limit for embeddings.
+// EffectiveEmbedWorkers returns a validated, positive concurrency limit for embeddings,
+// bounded to maxEmbedWorkers to prevent runaway resource consumption.
 func (c IndexConfig) EffectiveEmbedWorkers() int {
 	if c.EmbedWorkers <= 0 {
 		return 4
+	}
+	if c.EmbedWorkers > maxEmbedWorkers {
+		return maxEmbedWorkers
 	}
 	return c.EmbedWorkers
 }
 
 // EffectiveParseWorkers returns a validated, positive concurrency limit for AST parsing,
-// bounded to 16 to avoid saturating OS file descriptor limits.
+// bounded to maxParseWorkers to avoid saturating OS file descriptor limits.
 func (c IndexConfig) EffectiveParseWorkers() int {
 	if c.ParseWorkers <= 0 {
 		workers := runtime.NumCPU()
 		if workers <= 0 {
 			workers = 1
 		}
-		if workers > 16 {
-			workers = 16
+		if workers > maxParseWorkers {
+			workers = maxParseWorkers
 		}
 		return workers
 	}
-	if c.ParseWorkers > 16 {
-		return 16
+	if c.ParseWorkers > maxParseWorkers {
+		return maxParseWorkers
 	}
 	return c.ParseWorkers
 }
@@ -126,6 +133,8 @@ func CanonicalRepositoryID(root string) (string, error) {
 	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("resolve repository path %q: %w", abs, err)
 	}
 	sum := sha256.Sum256([]byte(filepath.ToSlash(abs)))
 	return hex.EncodeToString(sum[:]), nil
@@ -142,10 +151,13 @@ func DefaultCodePilotCacheDir() (string, error) {
 func (c IndexConfig) normalizedExcluded() []string {
 	seen := make(map[string]struct{}, len(c.ExcludedDirectories)+1)
 	for _, dir := range c.ExcludedDirectories {
-		clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(dir)))
-		clean = strings.TrimPrefix(clean, "./")
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			continue
+		}
+		clean := filepath.ToSlash(filepath.Clean(trimmed))
 		clean = strings.Trim(clean, "/")
-		if clean != "" {
+		if clean != "" && clean != "." {
 			seen[clean] = struct{}{}
 		}
 	}

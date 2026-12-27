@@ -2,6 +2,8 @@ package indexer
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -55,7 +57,11 @@ type parsedSourceFile struct {
 	name        string
 	dir         string
 	source      string
+	sha256      string
+	fset        *token.FileSet
+	file        *ast.File
 	structNames []string
+	vanished    bool
 }
 
 func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexState, error) {
@@ -85,6 +91,8 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		return nil, err
 	}
 
+	_, isDefaultHasher := idx.Hasher.(*SHA256FileHasher)
+	useCustomHasher := idx.Hasher != nil && !isDefaultHasher
 	hasher := idx.Hasher
 	if hasher == nil {
 		hasher = &SHA256FileHasher{}
@@ -98,9 +106,23 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		chunker = &CodeChunker{}
 	}
 
+	fsStore, isFSStore := idx.Store.(*FilesystemIndexStore)
+	if isFSStore {
+		unlock, err := fsStore.LockRepository(ctx, repoID)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
+
 	prev, err := idx.Store.Load(ctx, repoID)
 	if err != nil {
 		return nil, fmt.Errorf("load persisted index: %w", err)
+	}
+	if prev != nil {
+		if err := ValidatePersistedIndex(repoID, prev); err != nil {
+			return nil, fmt.Errorf("load persisted index: %w", err)
+		}
 	}
 
 	scanStart := time.Now()
@@ -135,9 +157,12 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 
 	unchanged := stringSet(changeSet.Unchanged)
+	addedSet := stringSet(changeSet.Added)
+	modifiedSet := stringSet(changeSet.Modified)
 	reprocess := stringSet(append(append([]string{}, changeSet.Added...), changeSet.Modified...))
 
 	keptByFile := make(map[string][]CodeDocument)
+	trackedFiles := make(map[string]struct{})
 	if prev != nil {
 		docsByID := make(map[int]CodeDocument, len(prev.Documents))
 		for _, doc := range prev.Documents {
@@ -147,6 +172,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			if !unchanged[path] {
 				continue
 			}
+			trackedFiles[path] = struct{}{}
 			for _, id := range meta.ChunkIDs {
 				doc, ok := docsByID[id]
 				if !ok {
@@ -202,7 +228,8 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 					fullPath := filepath.Join(cleanRoot, filepath.FromSlash(snap.Path))
 					sourceBytes, err := os.ReadFile(fullPath)
 					if err != nil {
-						if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+						if errors.Is(err, os.ErrNotExist) {
+							parsedFiles[i] = parsedSourceFile{name: snap.Path, vanished: true}
 							continue
 						}
 						parseOnce.Do(func() {
@@ -211,8 +238,10 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						})
 						return
 					}
+					sum := sha256.Sum256(sourceBytes)
 					source := string(sourceBytes)
-					file, err := parser.ParseFile(token.NewFileSet(), snap.Path, source, 0)
+					fset := token.NewFileSet()
+					file, err := parser.ParseFile(fset, snap.Path, source, 0)
 					if err != nil {
 						parseOnce.Do(func() {
 							parseErr = fmt.Errorf("parse %q: %w", snap.Path, err)
@@ -241,6 +270,9 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						name:        snap.Path,
 						dir:         dir,
 						source:      source,
+						sha256:      hex.EncodeToString(sum[:]),
+						fset:        fset,
+						file:        file,
 						structNames: structs,
 					}
 				}
@@ -256,11 +288,23 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 	metrics.ParseDuration = time.Since(parseStart)
 
-	// Combine extracted struct names deterministically
+	// Combine extracted struct names deterministically and track parsed files (including 0-chunk files)
+	parsedDigestByPath := make(map[string]string, len(parsedFiles))
 	for _, p := range parsedFiles {
 		if p.name == "" {
 			continue
 		}
+		if p.vanished {
+			if addedSet[p.name] {
+				stats.FilesAdded--
+			} else if modifiedSet[p.name] {
+				stats.FilesModified--
+				stats.FilesDeleted++
+			}
+			continue
+		}
+		trackedFiles[p.name] = struct{}{}
+		parsedDigestByPath[p.name] = p.sha256
 		if structNamesByDir[p.dir] == nil {
 			structNamesByDir[p.dir] = make(map[string]struct{})
 		}
@@ -270,7 +314,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		stats.FilesParsed++
 	}
 
-	// 2. Chunking
+	// 2. Chunking (reusing parsed ASTs)
 	chunkStart := time.Now()
 	type fileChunksPair struct {
 		path   string
@@ -278,10 +322,13 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 	var fileChunksList []fileChunksPair
 	for _, p := range parsedFiles {
-		if p.name == "" {
+		if p.name == "" || p.vanished {
 			continue
 		}
-		chunks, err := chunker.chunk(p.name, p.source, structNamesByDir[p.dir])
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		chunks, err := chunker.chunkParsedFile(p.name, p.source, p.fset, p.file, structNamesByDir[p.dir])
 		if err != nil {
 			return nil, fmt.Errorf("chunk %q: %w", p.name, err)
 		}
@@ -322,6 +369,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		var embedOnce sync.Once
 		var embedWg sync.WaitGroup
 
+		ctxEmbedder, hasCtxEmbed := idx.Embedder.(ContextEmbedder)
 		for w := 0; w < embedWorkers; w++ {
 			embedWg.Add(1)
 			go func() {
@@ -332,7 +380,13 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						return
 					}
 					task := tasks[i]
-					embedding, err := idx.Embedder.Embed(task.chunk.Text)
+					var embedding []float64
+					var err error
+					if hasCtxEmbed {
+						embedding, err = ctxEmbedder.EmbedContext(embedCtx, task.chunk.Text)
+					} else {
+						embedding, err = idx.Embedder.Embed(task.chunk.Text)
+					}
 					if err != nil {
 						embedOnce.Do(func() {
 							embedErr = fmt.Errorf("embed chunk %s in %q: %w", task.chunk.Name, task.path, err)
@@ -371,7 +425,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		newByFile[doc.Chunk.SourceFile] = append(newByFile[doc.Chunk.SourceFile], doc)
 	}
 
-	byFile := make(map[string][]CodeDocument)
+	byFile := make(map[string][]CodeDocument, len(keptByFile)+len(newByFile))
 	for path, docs := range keptByFile {
 		byFile[path] = docs
 	}
@@ -379,42 +433,62 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		byFile[path] = docs
 	}
 
-	documents, err := mergeDocumentsByFile(byFile)
-	if err != nil {
-		return nil, err
-	}
-
-	files := make(map[string]ManifestFile, len(byFile))
-	chunkIDsByFile := make(map[string][]int)
-	for _, doc := range documents {
-		chunkIDsByFile[doc.Chunk.SourceFile] = append(chunkIDsByFile[doc.Chunk.SourceFile], doc.Chunk.ID)
-	}
-
-	for path := range byFile {
+	// Build manifest file metadata before merging documents so any file that
+	// vanished before hashing (when using a custom FileHasher) is also removed
+	// from byFile and leaves no orphaned chunks.
+	files := make(map[string]ManifestFile, len(trackedFiles))
+	for path := range trackedFiles {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		snap, ok := snapshotByPath[path]
 		if !ok {
+			delete(byFile, path)
 			continue
 		}
 		meta := ManifestFile{
-			Size:     snap.Size,
-			ModTime:  snap.ModTime,
-			ChunkIDs: chunkIDsByFile[path],
+			Size:    snap.Size,
+			ModTime: snap.ModTime,
 		}
 		if unchanged[path] && prev != nil {
 			if prevMeta, exists := prev.Manifest.Files[path]; exists {
 				meta.SHA256 = prevMeta.SHA256
 			}
+		} else if !useCustomHasher {
+			meta.SHA256 = parsedDigestByPath[path]
 		}
 		if meta.SHA256 == "" {
 			digest, err := hasher.HashFile(ctx, filepath.Join(cleanRoot, filepath.FromSlash(path)))
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) || os.IsNotExist(err) {
+				if errors.Is(err, os.ErrNotExist) {
+					delete(byFile, path)
+					delete(trackedFiles, path)
+					if addedSet[path] {
+						stats.FilesAdded--
+					} else if modifiedSet[path] {
+						stats.FilesModified--
+						stats.FilesDeleted++
+					}
 					continue
 				}
 				return nil, fmt.Errorf("hash %q for manifest: %w", path, err)
 			}
 			meta.SHA256 = digest
 		}
+		files[path] = meta
+	}
+
+	documents, err := mergeDocumentsByFile(byFile)
+	if err != nil {
+		return nil, err
+	}
+
+	chunkIDsByFile := make(map[string][]int)
+	for _, doc := range documents {
+		chunkIDsByFile[doc.Chunk.SourceFile] = append(chunkIDsByFile[doc.Chunk.SourceFile], doc.Chunk.ID)
+	}
+	for path, meta := range files {
+		meta.ChunkIDs = chunkIDsByFile[path]
 		files[path] = meta
 	}
 
@@ -429,11 +503,20 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 
 	persistStart := time.Now()
-	state := &PersistedIndex{Manifest: manifest, Documents: documents}
-	if err := idx.Store.Commit(ctx, repoID, state); err != nil {
-		return nil, fmt.Errorf("commit index: %w", err)
+	if isUnchangedManifest(prev, changeSet, stats, fingerprint, files) {
+		manifest = prev.Manifest
+	} else {
+		state := &PersistedIndex{Manifest: manifest, Documents: documents}
+		if isFSStore {
+			err = fsStore.commitUnlocked(ctx, repoID, state)
+		} else {
+			err = idx.Store.Commit(ctx, repoID, state)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("commit index: %w", err)
+		}
+		metrics.PersistDuration = time.Since(persistStart)
 	}
-	metrics.PersistDuration = time.Since(persistStart)
 	metrics.TotalDuration = time.Since(totalStart)
 
 	metrics.FilesScanned = stats.FilesScanned
@@ -470,11 +553,11 @@ func (idx *IncrementalIndexer) Load(ctx context.Context, root string) (*IndexSta
 	if idx == nil {
 		return nil, fmt.Errorf("incremental indexer must not be nil")
 	}
-	if idx.Embedder == nil {
-		return nil, fmt.Errorf("embedder must not be nil")
-	}
 	if idx.Store == nil {
 		return nil, fmt.Errorf("index store must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	cleanRoot := filepath.Clean(root)
@@ -489,6 +572,9 @@ func (idx *IncrementalIndexer) Load(ctx context.Context, root string) (*IndexSta
 	if state == nil {
 		return nil, fmt.Errorf("no persisted index for repository %q", cleanRoot)
 	}
+	if err := ValidatePersistedIndex(repoID, state); err != nil {
+		return nil, fmt.Errorf("load persisted index: %w", err)
+	}
 	stats := IndexStats{FilesUnchanged: len(state.Manifest.Files), ChunksKept: len(state.Documents)}
 	metrics := telemetry.IndexMetrics{
 		StartTime:      loadStart,
@@ -498,6 +584,45 @@ func (idx *IncrementalIndexer) Load(ctx context.Context, root string) (*IndexSta
 		ChunksTotal:    len(state.Documents),
 	}
 	return idx.materialize(cleanRoot, state.Manifest, state.Documents, stats, metrics)
+}
+
+func isUnchangedManifest(
+	prev *PersistedIndex,
+	changeSet *ChangeSet,
+	stats IndexStats,
+	fingerprint string,
+	files map[string]ManifestFile,
+) bool {
+	if prev == nil || changeSet.FullReindex {
+		return false
+	}
+	if stats.FilesAdded != 0 || stats.FilesModified != 0 || stats.FilesDeleted != 0 {
+		return false
+	}
+	if prev.Manifest.SchemaVersion != indexSchemaVersion || prev.Manifest.IndexConfigFingerprint != fingerprint {
+		return false
+	}
+	if len(files) != len(prev.Manifest.Files) {
+		return false
+	}
+	for path, meta := range files {
+		prevMeta, ok := prev.Manifest.Files[path]
+		if !ok {
+			return false
+		}
+		if meta.Size != prevMeta.Size || !meta.ModTime.Equal(prevMeta.ModTime) || meta.SHA256 != prevMeta.SHA256 {
+			return false
+		}
+		if len(meta.ChunkIDs) != len(prevMeta.ChunkIDs) {
+			return false
+		}
+		for i := range meta.ChunkIDs {
+			if meta.ChunkIDs[i] != prevMeta.ChunkIDs[i] {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (idx *IncrementalIndexer) materialize(

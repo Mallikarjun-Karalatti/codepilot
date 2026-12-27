@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -76,6 +77,9 @@ type CodeSearchEngine struct {
 }
 
 func (e *CodeSearchEngine) Add(chunks []CodeChunk) error {
+	if e == nil || e.Embedder == nil {
+		return fmt.Errorf("search engine and embedder must not be nil")
+	}
 	newDocs := make([]CodeDocument, len(chunks))
 	for i, chunk := range chunks {
 		vec, err := e.Embedder.Embed(chunk.Text)
@@ -126,8 +130,16 @@ func (e *CodeSearchEngine) Search(query string, limit int) ([]CodeSearchResult, 
 }
 
 // Embedder generates dense vector embeddings for input strings.
+// Implementations must be safe for concurrent calls when IndexConfig.EmbedWorkers > 1.
 type Embedder interface {
 	Embed(text string) ([]float64, error)
+}
+
+// ContextEmbedder is an optional interface implemented by Embedder values that
+// support canceling in-flight embedding requests.
+type ContextEmbedder interface {
+	Embedder
+	EmbedContext(ctx context.Context, text string) ([]float64, error)
 }
 
 // ReceiverTypeName extracts the base identifier name of a method receiver.
@@ -175,6 +187,9 @@ func (c *CodeChunker) chunk(sourceFile string, source string, knownStructNames m
 }
 
 // ChunkWithKnownStructs chunks a Go source file with directory-level symbol resolution.
+// When knownStructNames is non-nil, cross-file mode is enabled: methods whose
+// receiver struct is not declared in this file are left with ParentID = 0 so
+// resolveCrossFileParentIDs can link (or gracefully decouple) them later.
 func (c *CodeChunker) ChunkWithKnownStructs(
 	sourceFile string,
 	source string,
@@ -185,6 +200,16 @@ func (c *CodeChunker) ChunkWithKnownStructs(
 	if err != nil {
 		return nil, err
 	}
+	return c.chunkParsedFile(sourceFile, source, fset, file, knownStructNames)
+}
+
+func (c *CodeChunker) chunkParsedFile(
+	sourceFile string,
+	source string,
+	fset *token.FileSet,
+	file *ast.File,
+	knownStructNames map[string]struct{},
+) ([]CodeChunk, error) {
 
 	type positionedChunk struct {
 		chunk CodeChunk
@@ -246,6 +271,7 @@ func (c *CodeChunker) ChunkWithKnownStructs(
 					len(fn.Recv.List),
 				)
 			}
+			var err error
 			parentName, err = receiverTypeName(fn.Recv.List[0])
 			if err != nil {
 				return nil, err

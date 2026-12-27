@@ -188,7 +188,7 @@ func TestConcurrentIndexingHandlesCancellation(t *testing.T) {
 		t.Fatal("expected error on cancelled context, got nil")
 	}
 	if !errors.Is(err, context.Canceled) {
-		t.Logf("got error on cancel: %v", err)
+		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }
 
