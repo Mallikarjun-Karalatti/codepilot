@@ -51,14 +51,37 @@ type FilesystemIndexStore struct {
 	BaseDir string
 
 	ops         *storeOps
-	vectorDType uint8 // 0 defaults to vectorDTypeFloat64
+	vectorDType uint8 // 0 defaults to vectorDTypeFloat32
 }
 
+// SetVectorDType selects the persisted binary vector format ("float32" or
+// "float64"; empty string resets to the default "float32"). Decoding always
+// supports both formats regardless of the configured write dtype.
+func (s *FilesystemIndexStore) SetVectorDType(name string) error {
+	if s == nil {
+		return fmt.Errorf("index store must not be nil")
+	}
+	if name == "" {
+		s.vectorDType = 0
+		return nil
+	}
+	dtype, _, err := parseVectorDTypeName(name)
+	if err != nil {
+		return err
+	}
+	s.vectorDType = dtype
+	return nil
+}
+
+// effectiveVectorDType defaults to float32 based on Phase 4.3 empirical
+// evaluation (1,126 chunks across 3 Go repos, 66 queries, qwen3-embedding:latest,
+// 0 ranking diffs vs float64). Callers needing full float64 precision can call
+// SetVectorDType("float64").
 func (s *FilesystemIndexStore) effectiveVectorDType() uint8 {
 	if s != nil && s.vectorDType != 0 {
 		return s.vectorDType
 	}
-	return vectorDTypeFloat64
+	return vectorDTypeFloat32
 }
 
 type storeOps struct {
