@@ -769,7 +769,7 @@ func (idx *IncrementalIndexer) Load(ctx context.Context, root string) (*IndexSta
 		return nil, fmt.Errorf("load persisted index: %w", err)
 	}
 	if state == nil {
-		return nil, fmt.Errorf("no persisted index for repository %q", cleanRoot)
+		return nil, fmt.Errorf("%w for repository %q", ErrIndexNotFound, cleanRoot)
 	}
 	if err := ValidatePersistedIndex(repoID, state); err != nil {
 		return nil, fmt.Errorf("load persisted index: %w", err)

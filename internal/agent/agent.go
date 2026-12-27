@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -215,8 +216,35 @@ func (a *CodePilotAgent) Run(ctx context.Context, goal string) (*AgentResult, er
 	return result, nil
 }
 
+var untrustedClosingTagRe = regexp.MustCompile(`(?i)<\s*/\s*(untrusted_tool_output|untrusted_code_context)\b`)
+
 func escapeUntrustedTag(s string) string {
-	return strings.ReplaceAll(s, "</untrusted_tool_output>", "<\\/untrusted_tool_output>")
+	return untrustedClosingTagRe.ReplaceAllStringFunc(s, func(match string) string {
+		return strings.Replace(match, "/", `\/`, 1)
+	})
+}
+
+func updateFenceState(lineTrim string, inFence bool, fenceLen int) (bool, int, bool) {
+	n := 0
+	for n < len(lineTrim) && lineTrim[n] == '`' {
+		n++
+	}
+	if n < 3 {
+		return inFence, fenceLen, false
+	}
+	rest := lineTrim[n:]
+	if inFence {
+		if n >= fenceLen && strings.TrimSpace(rest) == "" {
+			return false, 0, true
+		}
+		return inFence, fenceLen, false
+	}
+	// Per CommonMark, a backtick info string cannot itself contain backticks
+	// (prevents inline spans like ```code``` from opening a multi-line fence).
+	if strings.ContainsRune(rest, '`') {
+		return inFence, fenceLen, false
+	}
+	return true, n, true
 }
 
 func canonicalActionSignature(toolName string, args map[string]any, rawArgs string) string {
@@ -234,11 +262,18 @@ func canonicalActionSignature(toolName string, args map[string]any, rawArgs stri
 func parseAgentResponse(resp string) (thought, toolName, toolArgs string, isFinal bool) {
 	trimmed := strings.TrimSpace(resp)
 
-	// Only match Final Answer: or Action: at the start of a line so quoted text
-	// inside reasoning or snippets cannot spoof control flow.
+	// Only match Final Answer: or Action: at the start of a line outside fenced
+	// code blocks so quoted text or examples cannot spoof control flow.
 	lines := strings.Split(trimmed, "\n")
+	inFence := false
+	fenceLen := 0
 	for i, line := range lines {
 		lineTrim := strings.TrimSpace(line)
+		var isFenceLine bool
+		inFence, fenceLen, isFenceLine = updateFenceState(lineTrim, inFence, fenceLen)
+		if isFenceLine || inFence {
+			continue
+		}
 		if strings.HasPrefix(lineTrim, "Final Answer:") {
 			thought = strings.TrimSpace(strings.Join(lines[:i], "\n"))
 			thought = strings.TrimSpace(strings.TrimPrefix(thought, "Thought:"))
@@ -280,8 +315,15 @@ func parseAction(actionStr string) (name, args string) {
 
 func extractFinalAnswer(resp string) string {
 	lines := strings.Split(strings.TrimSpace(resp), "\n")
+	inFence := false
+	fenceLen := 0
 	for i, line := range lines {
 		lineTrim := strings.TrimSpace(line)
+		var isFenceLine bool
+		inFence, fenceLen, isFenceLine = updateFenceState(lineTrim, inFence, fenceLen)
+		if isFenceLine || inFence {
+			continue
+		}
 		if strings.HasPrefix(lineTrim, "Final Answer:") {
 			first := strings.TrimSpace(strings.TrimPrefix(lineTrim, "Final Answer:"))
 			if i+1 < len(lines) {

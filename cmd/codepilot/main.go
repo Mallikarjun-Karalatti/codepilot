@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -364,6 +365,41 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 	}
 
 	tools := agent.NewCodePilotTools(repo)
+	if port == "" {
+		port = "8080"
+	}
+	handler := newUIHandler(root, repo, tools, "127.0.0.1", port)
+	addr := net.JoinHostPort("127.0.0.1", port)
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("CodePilot Observability Console listening on http://%s for %s\n", addr, root)
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	}
+}
+
+func newUIHandler(root string, repo *retrieval.IndexedRepository, tools *agent.CodePilotTools, bindHost, bindPort string) http.Handler {
 	mux := http.NewServeMux()
 
 	// API: Workspace file & symbol tree
@@ -496,35 +532,116 @@ func runUI(ctx context.Context, root string, port string, verbose bool) error {
 		})
 	}
 
-	if port == "" {
-		port = "8080"
-	}
-	addr := net.JoinHostPort("127.0.0.1", port)
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      130 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	return browserSecurityMiddleware(mux, bindHost, bindPort)
+}
 
-	errCh := make(chan error, 1)
-	go func() {
-		fmt.Printf("CodePilot Observability Console listening on http://%s for %s\n", addr, root)
-		errCh <- server.ListenAndServe()
-	}()
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
 
-	select {
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+func allowedHostSet(bindHost string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	h := strings.ToLower(strings.TrimSpace(bindHost))
+	if h == "" || isLoopbackHost(h) {
+		allowed["127.0.0.1"] = struct{}{}
+		allowed["localhost"] = struct{}{}
+		allowed["::1"] = struct{}{}
+		return allowed
+	}
+	if h != "0.0.0.0" && h != "::" {
+		allowed[h] = struct{}{}
+	}
+	return allowed
+}
+
+func parseHostAndPort(rawHost, defaultPort string) (host, port string, ok bool) {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\?#@ \t\r\n") {
+		return "", "", false
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if h == "" || p == "" {
+			return "", "", false
 		}
-		return nil
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return server.Shutdown(shutdownCtx)
+		return strings.ToLower(h), p, true
 	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		if net.ParseIP(inner) == nil {
+			return "", "", false
+		}
+		return strings.ToLower(inner), defaultPort, true
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", "", false
+	}
+	return strings.ToLower(trimmed), defaultPort, true
+}
+
+func isAllowedHostHeader(rawHost string, allowed map[string]struct{}, bindPort string) bool {
+	if rawHost == "" || bindPort == "" {
+		return false
+	}
+	h, p, ok := parseHostAndPort(rawHost, "80")
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func isAllowedOriginHeader(rawOrigin string, allowed map[string]struct{}, bindPort string) bool {
+	trimmed := strings.TrimSpace(rawOrigin)
+	if trimmed == "" {
+		return true
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+		return false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	defaultPort := "80"
+	if u.Scheme == "https" {
+		defaultPort = "443"
+	}
+	h, p, ok := parseHostAndPort(u.Host, defaultPort)
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func browserSecurityMiddleware(next http.Handler, bindHost, bindPort string) http.Handler {
+	allowed := allowedHostSet(bindHost)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHostHeader(r.Host, allowed, bindPort) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if !isAllowedOriginHeader(r.Header.Get("Origin"), allowed, bindPort) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

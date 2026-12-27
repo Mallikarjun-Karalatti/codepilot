@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,9 +15,21 @@ import (
 	"codepilot/internal/retrieval"
 )
 
+// ErrInvalidToolInput indicates that a caller supplied an unknown tool name,
+// invalid arguments, or a disallowed path/range.
+var ErrInvalidToolInput = errors.New("invalid tool input")
+
+func invalidToolInput(format string, args ...any) error {
+	all := make([]any, 0, len(args)+1)
+	all = append(all, ErrInvalidToolInput)
+	all = append(all, args...)
+	return fmt.Errorf("%w: "+format, all...)
+}
+
 const (
 	defaultSearchLimit = 5
 	maxSearchLimit     = 25
+	maxSymbolResults   = 100
 	maxReadFileBytes   = 512 * 1024
 	maxReadFileLines   = 500
 	maxReadOutputBytes = 64 * 1024
@@ -57,20 +70,20 @@ func NewCodePilotTools(repo *retrieval.IndexedRepository) *CodePilotTools {
 func validateRepoRelativePath(relPath string) (string, error) {
 	trimmed := strings.TrimSpace(relPath)
 	if trimmed == "" {
-		return "", fmt.Errorf("path must not be empty")
+		return "", invalidToolInput("path must not be empty")
 	}
 	if strings.ContainsRune(trimmed, '\x00') {
-		return "", fmt.Errorf("invalid path %q: contains NUL byte", relPath)
+		return "", invalidToolInput("invalid path %q: contains NUL byte", relPath)
 	}
 	if strings.ContainsRune(trimmed, '\\') {
-		return "", fmt.Errorf("invalid path %q: backslashes are not allowed", relPath)
+		return "", invalidToolInput("invalid path %q: backslashes are not allowed", relPath)
 	}
 	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") {
-		return "", fmt.Errorf("invalid path %q: absolute paths are not allowed", relPath)
+		return "", invalidToolInput("invalid path %q: absolute paths are not allowed", relPath)
 	}
 	cleanRel := filepath.ToSlash(filepath.Clean(trimmed))
 	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
-		return "", fmt.Errorf("invalid path %q: path cannot escape repository root", relPath)
+		return "", invalidToolInput("invalid path %q: path cannot escape repository root", relPath)
 	}
 	return cleanRel, nil
 }
@@ -103,7 +116,7 @@ func rejectUnknownArgs(args map[string]any, allowed ...string) error {
 	}
 	for k := range args {
 		if _, ok := allowedSet[k]; !ok {
-			return fmt.Errorf("unexpected argument %q", k)
+			return invalidToolInput("unexpected argument %q", k)
 		}
 	}
 	return nil
@@ -112,14 +125,14 @@ func rejectUnknownArgs(args map[string]any, allowed ...string) error {
 func requireStringArg(args map[string]any, key string) (string, error) {
 	raw, exists := args[key]
 	if !exists {
-		return "", fmt.Errorf("missing required argument %q", key)
+		return "", invalidToolInput("missing required argument %q", key)
 	}
 	val, ok := raw.(string)
 	if !ok {
-		return "", fmt.Errorf("argument %q must be a string", key)
+		return "", invalidToolInput("argument %q must be a string", key)
 	}
 	if strings.TrimSpace(val) == "" {
-		return "", fmt.Errorf("argument %q must not be empty", key)
+		return "", invalidToolInput("argument %q must not be empty", key)
 	}
 	return val, nil
 }
@@ -131,27 +144,34 @@ func optionalStringArg(args map[string]any, key string) (string, error) {
 	}
 	val, ok := raw.(string)
 	if !ok {
-		return "", fmt.Errorf("argument %q must be a string", key)
+		return "", invalidToolInput("argument %q must be a string", key)
 	}
 	return val, nil
 }
 
-func optionalIntArg(args map[string]any, key string, defaultVal int) (int, error) {
+func optionalIntArg(args map[string]any, key string, defaultVal, minVal, maxVal int) (int, error) {
 	raw, exists := args[key]
 	if !exists || raw == nil {
 		return defaultVal, nil
 	}
 	val, ok := raw.(float64)
 	if !ok {
-		return 0, fmt.Errorf("argument %q must be an integer", key)
+		return 0, invalidToolInput("argument %q must be an integer", key)
 	}
 	if math.IsNaN(val) || math.IsInf(val, 0) || math.Trunc(val) != val {
-		return 0, fmt.Errorf("argument %q must be a finite integer", key)
+		return 0, invalidToolInput("argument %q must be a finite integer", key)
 	}
 	if val < math.MinInt32 || val > math.MaxInt32 {
-		return 0, fmt.Errorf("argument %q is out of range", key)
+		return 0, invalidToolInput("argument %q is out of range", key)
 	}
-	return int(val), nil
+	n := int(val)
+	if n < minVal {
+		return 0, invalidToolInput("argument %q must be >= %d", key, minVal)
+	}
+	if maxVal > 0 && n > maxVal {
+		return 0, invalidToolInput("argument %q must be <= %d", key, maxVal)
+	}
+	return n, nil
 }
 
 // ToolSearchResult represents a search result formatted for tool consumers.
@@ -190,9 +210,12 @@ func (t *CodePilotTools) SearchCode(query string, limit int) ([]ToolSearchResult
 		return nil, fmt.Errorf("search tool is not initialized")
 	}
 	if strings.TrimSpace(query) == "" {
-		return nil, fmt.Errorf("search query must not be empty")
+		return nil, invalidToolInput("search query must not be empty")
 	}
-	if limit <= 0 {
+	if limit < 0 {
+		return nil, invalidToolInput("limit must be >= 0")
+	}
+	if limit == 0 {
 		limit = defaultSearchLimit
 	}
 	if limit > maxSearchLimit {
@@ -221,8 +244,9 @@ func (t *CodePilotTools) SearchCode(query string, limit int) ([]ToolSearchResult
 	return results, nil
 }
 
-// ReadFile reads lines from an indexed, non-sensitive repository file safely
-// using os.OpenRoot to prevent path traversal and symlink escapes.
+// ReadFile reads lines from an indexed, non-sensitive regular repository file
+// safely using os.OpenRoot to prevent path traversal and symlink escapes.
+// When no lines are returned (for example, startLine is beyond EOF), EndLine is 0.
 func (t *CodePilotTools) ReadFile(relPath string, startLine, endLine int) (*FileLineRange, error) {
 	if t == nil || t.repo == nil {
 		return nil, fmt.Errorf("read_file tool is not initialized")
@@ -232,21 +256,22 @@ func (t *CodePilotTools) ReadFile(relPath string, startLine, endLine int) (*File
 		return nil, err
 	}
 	if isSensitiveRepoPath(cleanRel) {
-		return nil, fmt.Errorf("access to sensitive path %q is denied", cleanRel)
+		return nil, invalidToolInput("access to sensitive path %q is denied", cleanRel)
 	}
-	if len(t.repo.Manifest.Files) > 0 {
-		if _, indexed := t.repo.Manifest.Files[cleanRel]; !indexed {
-			return nil, fmt.Errorf("file %q is not in the repository index", cleanRel)
-		}
+	if _, indexed := t.repo.Manifest.Files[cleanRel]; !indexed {
+		return nil, invalidToolInput("file %q is not in the repository index", cleanRel)
 	}
-	if startLine <= 0 {
+	if startLine < 0 {
+		return nil, invalidToolInput("start_line must be >= 1")
+	}
+	if startLine == 0 {
 		startLine = 1
 	}
 	if endLine < 0 {
-		return nil, fmt.Errorf("end_line must be >= 0")
+		return nil, invalidToolInput("end_line must be >= 0")
 	}
 	if endLine > 0 && endLine < startLine {
-		return nil, fmt.Errorf("end_line (%d) must be >= start_line (%d)", endLine, startLine)
+		return nil, invalidToolInput("end_line (%d) must be >= start_line (%d)", endLine, startLine)
 	}
 
 	rootFS, err := os.OpenRoot(t.repo.Root)
@@ -254,6 +279,15 @@ func (t *CodePilotTools) ReadFile(relPath string, startLine, endLine int) (*File
 		return nil, fmt.Errorf("open repository root: %w", err)
 	}
 	defer rootFS.Close()
+
+	// Stat before Open so FIFOs/devices/sockets are rejected without blocking in open(2).
+	preInfo, err := rootFS.Stat(filepath.FromSlash(cleanRel))
+	if err != nil {
+		return nil, fmt.Errorf("stat file %q: %w", cleanRel, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, invalidToolInput("path %q is not a regular file", cleanRel)
+	}
 
 	file, err := rootFS.Open(filepath.FromSlash(cleanRel))
 	if err != nil {
@@ -265,11 +299,11 @@ func (t *CodePilotTools) ReadFile(relPath string, startLine, endLine int) (*File
 	if err != nil {
 		return nil, fmt.Errorf("stat file %q: %w", cleanRel, err)
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("path %q is a directory", cleanRel)
+	if !info.Mode().IsRegular() {
+		return nil, invalidToolInput("path %q is not a regular file", cleanRel)
 	}
 	if info.Size() > maxReadFileBytes {
-		return nil, fmt.Errorf("file %q exceeds maximum readable size of %d bytes", cleanRel, maxReadFileBytes)
+		return nil, invalidToolInput("file %q exceeds maximum readable size of %d bytes", cleanRel, maxReadFileBytes)
 	}
 
 	scanner := bufio.NewScanner(file)
@@ -297,9 +331,9 @@ func (t *CodePilotTools) ReadFile(relPath string, startLine, endLine int) (*File
 		return nil, fmt.Errorf("read file %q: %w", cleanRel, err)
 	}
 
-	actualEnd := startLine - 1 + len(lines)
-	if actualEnd < startLine {
-		actualEnd = startLine - 1
+	actualEnd := 0
+	if len(lines) > 0 {
+		actualEnd = startLine - 1 + len(lines)
 	}
 	return &FileLineRange{
 		Path:      cleanRel,
@@ -336,10 +370,14 @@ func (t *CodePilotTools) ListFiles(prefix string) ([]string, error) {
 }
 
 // FindSymbol finds functions, methods, or structs matching the given symbol name.
+// Results are capped at maxSymbolResults.
 func (t *CodePilotTools) FindSymbol(name string) ([]SymbolReference, error) {
+	if t == nil || t.repo == nil {
+		return nil, fmt.Errorf("find_symbol tool is not initialized")
+	}
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" {
-		return nil, fmt.Errorf("symbol name must not be empty")
+		return nil, invalidToolInput("symbol name must not be empty")
 	}
 	var exact []SymbolReference
 	var fuzzy []SymbolReference
@@ -360,16 +398,26 @@ func (t *CodePilotTools) FindSymbol(name string) ([]SymbolReference, error) {
 		}
 	}
 	if len(exact) > 0 {
+		if len(exact) > maxSymbolResults {
+			exact = exact[:maxSymbolResults]
+		}
 		return exact, nil
+	}
+	if len(fuzzy) > maxSymbolResults {
+		fuzzy = fuzzy[:maxSymbolResults]
 	}
 	return fuzzy, nil
 }
 
 // FindCallers finds functions or methods that call the specified function.
+// Results are capped at maxSymbolResults.
 func (t *CodePilotTools) FindCallers(functionName string) ([]SymbolReference, error) {
+	if t == nil || t.repo == nil || t.repo.Graph == nil {
+		return nil, fmt.Errorf("find_callers tool is not initialized")
+	}
 	trimmed := strings.TrimSpace(functionName)
 	if trimmed == "" {
-		return nil, fmt.Errorf("function name must not be empty")
+		return nil, invalidToolInput("function name must not be empty")
 	}
 	var targetChunkIDs []int
 	for _, chunk := range t.repo.Chunks {
@@ -398,16 +446,23 @@ func (t *CodePilotTools) FindCallers(functionName string) ([]SymbolReference, er
 				Name:       callerChunk.Name,
 				ParentName: callerChunk.ParentName,
 			})
+			if len(callers) >= maxSymbolResults {
+				return callers, nil
+			}
 		}
 	}
 	return callers, nil
 }
 
 // FindCallees finds functions or methods called by the specified function.
+// Results are capped at maxSymbolResults.
 func (t *CodePilotTools) FindCallees(functionName string) ([]SymbolReference, error) {
+	if t == nil || t.repo == nil || t.repo.Graph == nil {
+		return nil, fmt.Errorf("find_callees tool is not initialized")
+	}
 	trimmed := strings.TrimSpace(functionName)
 	if trimmed == "" {
-		return nil, fmt.Errorf("function name must not be empty")
+		return nil, invalidToolInput("function name must not be empty")
 	}
 	var sourceChunkIDs []int
 	for _, chunk := range t.repo.Chunks {
@@ -436,6 +491,9 @@ func (t *CodePilotTools) FindCallees(functionName string) ([]SymbolReference, er
 				Name:       calleeChunk.Name,
 				ParentName: calleeChunk.ParentName,
 			})
+			if len(callees) >= maxSymbolResults {
+				return callees, nil
+			}
 		}
 	}
 	return callees, nil
@@ -477,7 +535,7 @@ func (t *CodePilotTools) Definitions() []ToolDefinition {
 			Description: "Search code semantically and lexically using hybrid retrieval and RRF ranking.",
 			Parameters: map[string]ToolParam{
 				"query": {Type: "string", Description: "Natural language query or code symbol to find.", Required: true},
-				"limit": {Type: "integer", Description: "Maximum number of results to return (default 5, max 25)."},
+				"limit": {Type: "integer", Description: "Maximum number of results to return (default 5, min 1, max 25)."},
 			},
 			Handler: func(args map[string]any) (any, error) {
 				if err := rejectUnknownArgs(args, "query", "limit"); err != nil {
@@ -487,7 +545,7 @@ func (t *CodePilotTools) Definitions() []ToolDefinition {
 				if err != nil {
 					return nil, err
 				}
-				limit, err := optionalIntArg(args, "limit", defaultSearchLimit)
+				limit, err := optionalIntArg(args, "limit", defaultSearchLimit, 1, maxSearchLimit)
 				if err != nil {
 					return nil, err
 				}
@@ -499,8 +557,8 @@ func (t *CodePilotTools) Definitions() []ToolDefinition {
 			Description: "Read lines from an indexed file in the repository.",
 			Parameters: map[string]ToolParam{
 				"path":       {Type: "string", Description: "Relative path of the file to read.", Required: true},
-				"start_line": {Type: "integer", Description: "1-indexed starting line number (default 1)."},
-				"end_line":   {Type: "integer", Description: "1-indexed ending line number (default EOF)."},
+				"start_line": {Type: "integer", Description: "1-indexed starting line number (default 1, min 1)."},
+				"end_line":   {Type: "integer", Description: "1-indexed ending line number (default 0 for EOF)."},
 			},
 			Handler: func(args map[string]any) (any, error) {
 				if err := rejectUnknownArgs(args, "path", "start_line", "end_line"); err != nil {
@@ -510,11 +568,11 @@ func (t *CodePilotTools) Definitions() []ToolDefinition {
 				if err != nil {
 					return nil, err
 				}
-				start, err := optionalIntArg(args, "start_line", 1)
+				start, err := optionalIntArg(args, "start_line", 1, 1, 0)
 				if err != nil {
 					return nil, err
 				}
-				end, err := optionalIntArg(args, "end_line", 0)
+				end, err := optionalIntArg(args, "end_line", 0, 0, 0)
 				if err != nil {
 					return nil, err
 				}
@@ -627,5 +685,5 @@ func (t *CodePilotTools) ExecuteTool(name string, args map[string]any) (string, 
 			return string(data), nil
 		}
 	}
-	return "", fmt.Errorf("unknown tool %q", name)
+	return "", invalidToolInput("unknown tool %q", name)
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -40,8 +41,11 @@ const (
 	mcpErrInternalError  = -32603
 
 	maxMCPMessageBytes = 1 * 1024 * 1024
+	maxMCPDiscardBytes = 1 * 1024 * 1024
 	maxMCPOutputBytes  = 256 * 1024
 )
+
+var errMCPFrameTooLarge = errors.New("MCP request frame exceeds maximum allowed size")
 
 // MCPServer exposes CodePilot repository intelligence tools via the Model Context Protocol (MCP).
 type MCPServer struct {
@@ -61,43 +65,66 @@ func parseJSONRPCID(raw json.RawMessage) (id any, present bool, valid bool) {
 	if bytes.Equal(trimmed, []byte("null")) {
 		return nil, true, true
 	}
-	var strID string
-	if err := json.Unmarshal(trimmed, &strID); err == nil {
-		return strID, true, true
+	if trimmed[0] == '"' {
+		var strID string
+		if err := json.Unmarshal(trimmed, &strID); err == nil {
+			return strID, true, true
+		}
+		return nil, true, false
 	}
-	var numID json.Number
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	if err := dec.Decode(&numID); err == nil && dec.More() == false {
-		if f, err := numID.Float64(); err == nil {
-			return f, true, true
+	// Accept JSON numbers losslessly via json.Number so large integer IDs (>2^53)
+	// are echoed without float64 precision loss.
+	if trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9') {
+		var numID json.Number
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&numID); err == nil && dec.Decode(&struct{}{}) == io.EOF {
+			return numID, true, true
 		}
 	}
 	return nil, true, false
 }
 
 // readLineBounded reads a single newline-delimited message up to maxBytes.
-// Returns tooLong=true if the line exceeded maxBytes; the remainder of the line is discarded.
-func readLineBounded(br *bufio.Reader, maxBytes int) (line []byte, tooLong bool, err error) {
+// When a line exceeds maxBytes, it discards at most maxDiscardBytes looking for
+// the terminating newline so callers can recover from modestly oversized frames
+// without allowing an unbounded discard loop on a newline-free stream.
+//
+// Cancellation note: ctx.Err() is checked between underlying ReadLine calls,
+// so cancellation takes effect promptly whenever the reader returns. If r is a
+// blocking os.Stdin pipe with no incoming data, ReadLine blocks until data,
+// EOF, or the caller closes the reader.
+func readLineBounded(ctx context.Context, br *bufio.Reader, maxBytes, maxDiscardBytes int) (line []byte, tooLong bool, discardLimitHit bool, err error) {
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, false, false, err
+		}
 		chunk, isPrefix, readErr := br.ReadLine()
 		if len(chunk) > 0 {
 			if len(line)+len(chunk) > maxBytes {
-				tooLong = true
+				discarded := len(line) + len(chunk) - maxBytes
+				line = nil // release accumulated buffer immediately
 				for isPrefix && readErr == nil {
-					_, isPrefix, readErr = br.ReadLine()
+					if err := ctx.Err(); err != nil {
+						return nil, true, false, err
+					}
+					if discarded > maxDiscardBytes {
+						return nil, true, true, nil
+					}
+					chunk, isPrefix, readErr = br.ReadLine()
+					discarded += len(chunk)
 				}
-				return nil, true, readErr
+				return nil, true, false, readErr
 			}
 			line = append(line, chunk...)
 		}
 		if !isPrefix || readErr != nil {
-			return line, false, readErr
+			return line, false, false, readErr
 		}
 	}
 }
 
-// Serve reads JSON-RPC messages from reader and writes responses to writer until EOF, write error, or context cancellation.
+// Serve reads JSON-RPC messages from reader and writes responses to writer until EOF, write error, oversized unrecovered frame, or context cancellation.
 func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	if s == nil || s.tools == nil {
 		return fmt.Errorf("MCP server tools must not be nil")
@@ -111,8 +138,15 @@ func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		rawLine, tooLong, readErr := readLineBounded(br, maxMCPMessageBytes)
+		rawLine, tooLong, discardLimitHit, readErr := readLineBounded(ctx, br, maxMCPMessageBytes, maxMCPDiscardBytes)
+		if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+			return readErr
+		}
 		if tooLong {
+			if discardLimitHit {
+				_ = s.sendError(w, nil, mcpErrInvalidRequest, fmt.Sprintf("request exceeds maximum size of %d bytes; closing transport", maxMCPMessageBytes))
+				return errMCPFrameTooLarge
+			}
 			if err := s.sendError(w, nil, mcpErrInvalidRequest, fmt.Sprintf("request exceeds maximum size of %d bytes", maxMCPMessageBytes)); err != nil {
 				return err
 			}
@@ -120,12 +154,12 @@ func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 				if errors.Is(readErr, io.EOF) {
 					return nil
 				}
-				return readErr
+				return fmt.Errorf("MCP transport read error")
 			}
 			continue
 		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return readErr
+			return fmt.Errorf("MCP transport read error")
 		}
 		if len(bytes.TrimSpace(rawLine)) == 0 {
 			if errors.Is(readErr, io.EOF) {
@@ -138,17 +172,11 @@ func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 		}
 
 		trimmed := bytes.TrimSpace(rawLine)
-		if trimmed[0] == '[' {
-			if err := s.sendError(w, nil, mcpErrInvalidRequest, "batch requests are not supported"); err != nil {
-				return err
-			}
-			continue
-		}
-
-		var req jsonRPCRequest
+		// First check JSON syntax strictly so malformed JSON returns -32700, while
+		// syntactically valid JSON with invalid JSON-RPC structure returns -32600.
+		var rawValue json.RawMessage
 		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		if err := dec.Decode(&rawValue); err != nil {
 			if err := s.sendError(w, nil, mcpErrParseError, fmt.Sprintf("parse error: %v", err)); err != nil {
 				return err
 			}
@@ -161,8 +189,42 @@ func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 			continue
 		}
 
-		idVal, hasID, validID := parseJSONRPCID(req.ID)
-		if !validID || req.JSONRPC != "2.0" || strings.TrimSpace(req.Method) == "" {
+		if trimmed[0] == '[' {
+			if err := s.sendError(w, nil, mcpErrInvalidRequest, "batch requests are not supported"); err != nil {
+				return err
+			}
+			continue
+		}
+		if trimmed[0] != '{' {
+			if err := s.sendError(w, nil, mcpErrInvalidRequest, "invalid JSON-RPC 2.0 request"); err != nil {
+				return err
+			}
+			continue
+		}
+
+		var envelope map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &envelope); err != nil {
+			if err := s.sendError(w, nil, mcpErrInvalidRequest, "invalid JSON-RPC 2.0 request"); err != nil {
+				return err
+			}
+			continue
+		}
+		unknownField := false
+		for key := range envelope {
+			switch key {
+			case "jsonrpc", "id", "method", "params":
+			default:
+				unknownField = true
+			}
+		}
+
+		idVal, hasID, validID := parseJSONRPCID(envelope["id"])
+		var version string
+		validVersion := json.Unmarshal(envelope["jsonrpc"], &version) == nil && version == "2.0"
+		var method string
+		validMethod := json.Unmarshal(envelope["method"], &method) == nil && strings.TrimSpace(method) != ""
+
+		if unknownField || !validID || !validVersion || !validMethod {
 			respID := any(nil)
 			if validID && hasID {
 				respID = idVal
@@ -171,6 +233,13 @@ func (s *MCPServer) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 				return err
 			}
 			continue
+		}
+
+		req := jsonRPCRequest{
+			JSONRPC: version,
+			ID:      envelope["id"],
+			Method:  method,
+			Params:  envelope["params"],
 		}
 
 		// Per JSON-RPC 2.0, notifications (requests without id) must not receive a response.
@@ -220,14 +289,20 @@ func (s *MCPServer) handleRequest(ctx context.Context, req *jsonRPCRequest, id a
 
 	switch req.Method {
 	case "initialize":
-		if len(bytes.TrimSpace(req.Params)) > 0 {
-			var initParams map[string]any
-			if err := json.Unmarshal(req.Params, &initParams); err != nil {
-				return &jsonRPCResponse{
-					JSONRPC: "2.0",
-					ID:      id,
-					Error:   &jsonRPCError{Code: mcpErrInvalidParams, Message: "initialize params must be a JSON object"},
-				}
+		trimmedParams := bytes.TrimSpace(req.Params)
+		if len(trimmedParams) == 0 || trimmedParams[0] != '{' {
+			return &jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &jsonRPCError{Code: mcpErrInvalidRequest, Message: "initialize params must be a JSON object"},
+			}
+		}
+		var initParams map[string]any
+		if err := json.Unmarshal(trimmedParams, &initParams); err != nil {
+			return &jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      id,
+				Error:   &jsonRPCError{Code: mcpErrInvalidRequest, Message: "initialize params must be a JSON object"},
 			}
 		}
 		return &jsonRPCResponse{
@@ -270,6 +345,7 @@ func (s *MCPServer) handleRequest(ctx context.Context, req *jsonRPCRequest, id a
 					required = append(required, pName)
 				}
 			}
+			sort.Strings(required)
 
 			toolList[i] = map[string]any{
 				"name":        def.Name,
@@ -363,13 +439,20 @@ func (s *MCPServer) handleRequest(ctx context.Context, req *jsonRPCRequest, id a
 
 func sanitizeToolError(err error) string {
 	msg := err.Error()
-	if strings.Contains(msg, "open ") || strings.Contains(msg, "stat ") {
+	if strings.HasPrefix(msg, "open repository root") {
+		return "repository access failed"
+	}
+	if strings.Contains(msg, "open ") || strings.Contains(msg, "stat ") || strings.Contains(msg, "read file ") {
 		if strings.Contains(msg, "permission denied") {
 			return "permission denied"
 		}
 		if strings.Contains(msg, "no such file") {
 			return "file not found"
 		}
+		if strings.Contains(msg, "is a directory") {
+			return "path is a directory"
+		}
+		return "file access failed"
 	}
 	return msg
 }

@@ -6,13 +6,17 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -64,19 +68,10 @@ func main() {
 		Logger:   logger,
 	}
 
-	state, err := idx.Load(ctx, repoPath)
+	state, err := loadOrIndexRepository(ctx, idx, repoPath)
 	if err != nil {
-		if errors.Is(err, indexer.ErrCorruptedIndex) {
-			fmt.Fprintf(os.Stderr, "Persisted index for %q is corrupted: %v\n", repoPath, err)
-			os.Exit(1)
-		}
-		fmt.Printf("Index not found for %q (%v). Auto-indexing now...\n", repoPath, err)
-		state, err = idx.Index(ctx, repoPath)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error indexing repository: %v\n", err)
-			os.Exit(1)
-		}
-		fmt.Printf("Indexing complete: %d chunks indexed.\n", len(state.Documents))
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
 
 	repo, err := retrieval.NewIndexedRepository(state, idx.Embedder)
@@ -97,6 +92,75 @@ func main() {
 		return
 	}
 
+	handler := newServerHandler(repoPath, repo, tools, *host, *port)
+
+	addr := net.JoinHostPort(*host, *port)
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("CodePilot Server listening on http://%s for repository %s\n", addr, repoPath)
+		errCh <- server.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
+			os.Exit(1)
+		}
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "Server shutdown error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func loadOrIndexRepository(ctx context.Context, idx *indexer.IncrementalIndexer, repoPath string) (*indexer.IndexState, error) {
+	state, err := idx.Load(ctx, repoPath)
+	if err == nil {
+		return state, nil
+	}
+	if errors.Is(err, indexer.ErrCorruptedIndex) {
+		return nil, fmt.Errorf("persisted index for %q is corrupted: %w", repoPath, err)
+	}
+	if !errors.Is(err, indexer.ErrIndexNotFound) {
+		return nil, fmt.Errorf("failed to load persisted index for %q: %w", repoPath, err)
+	}
+	fmt.Printf("Index not found for %q. Auto-indexing now...\n", repoPath)
+	state, err = idx.Index(ctx, repoPath)
+	if err != nil {
+		return nil, fmt.Errorf("error indexing repository %q: %w", repoPath, err)
+	}
+	fmt.Printf("Indexing complete: %d chunks indexed.\n", len(state.Documents))
+	return state, nil
+}
+
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data after JSON object")
+	}
+	return nil
+}
+
+func newServerHandler(repoPath string, repo *retrieval.IndexedRepository, tools *agent.CodePilotTools, bindHost, bindPort string) http.Handler {
 	mux := http.NewServeMux()
 
 	// 1. Workspace API
@@ -212,13 +276,14 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBodyBytes)
+		if !hasJSONContentType(r) {
+			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+			return
+		}
 		var req struct {
 			Goal string `json:"goal"`
 		}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		if err := decodeStrictJSON(w, r, &req); err != nil {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
@@ -243,21 +308,26 @@ func main() {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxHTTPRequestBodyBytes)
+		if !hasJSONContentType(r) {
+			http.Error(w, "unsupported media type", http.StatusUnsupportedMediaType)
+			return
+		}
 		var req struct {
 			Name string         `json:"name"`
 			Args map[string]any `json:"args"`
 		}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		if err := decodeStrictJSON(w, r, &req); err != nil {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
 		result, err := tools.ExecuteTool(req.Name, req.Args)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tool error (%s): %v\n", req.Name, err)
-			http.Error(w, "tool execution failed", http.StatusBadRequest)
+			if errors.Is(err, agent.ErrInvalidToolInput) {
+				http.Error(w, "invalid tool request", http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "tool execution failed", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -289,35 +359,130 @@ func main() {
 		})
 	}
 
-	addr := net.JoinHostPort(*host, *port)
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      130 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	return browserSecurityMiddleware(mux, bindHost, bindPort)
+}
 
-	errCh := make(chan error, 1)
-	go func() {
-		fmt.Printf("CodePilot Server listening on http://%s for repository %s\n", addr, repoPath)
-		errCh <- server.ListenAndServe()
-	}()
-
-	select {
-	case err := <-errCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			fmt.Fprintf(os.Stderr, "Server error: %v\n", err)
-			os.Exit(1)
-		}
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			fmt.Fprintf(os.Stderr, "Server shutdown error: %v\n", err)
-			os.Exit(1)
-		}
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
 	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func allowedHostSet(bindHost string) map[string]struct{} {
+	allowed := make(map[string]struct{})
+	h := strings.ToLower(strings.TrimSpace(bindHost))
+	if h == "" || isLoopbackHost(h) {
+		allowed["127.0.0.1"] = struct{}{}
+		allowed["localhost"] = struct{}{}
+		allowed["::1"] = struct{}{}
+		return allowed
+	}
+	if h != "0.0.0.0" && h != "::" {
+		allowed[h] = struct{}{}
+	}
+	return allowed
+}
+
+func parseHostAndPort(rawHost, defaultPort string) (host, port string, ok bool) {
+	trimmed := strings.TrimSpace(rawHost)
+	if trimmed == "" || strings.ContainsAny(trimmed, "/\\?#@ \t\r\n") {
+		return "", "", false
+	}
+	if h, p, err := net.SplitHostPort(trimmed); err == nil {
+		if h == "" || p == "" {
+			return "", "", false
+		}
+		return strings.ToLower(h), p, true
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		inner := trimmed[1 : len(trimmed)-1]
+		if net.ParseIP(inner) == nil {
+			return "", "", false
+		}
+		return strings.ToLower(inner), defaultPort, true
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", "", false
+	}
+	return strings.ToLower(trimmed), defaultPort, true
+}
+
+func isAllowedHostHeader(rawHost string, allowed map[string]struct{}, bindPort string) bool {
+	if rawHost == "" || bindPort == "" {
+		return false
+	}
+	h, p, ok := parseHostAndPort(rawHost, "80")
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		// Wildcard bind (e.g. 0.0.0.0 / ::) explicitly opted in by operator:
+		// still require syntactically valid host matching the listener port.
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func isAllowedOriginHeader(rawOrigin string, allowed map[string]struct{}, bindPort string) bool {
+	trimmed := strings.TrimSpace(rawOrigin)
+	if trimmed == "" {
+		return true
+	}
+	if strings.EqualFold(trimmed, "null") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Host == "" {
+		return false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	defaultPort := "80"
+	if u.Scheme == "https" {
+		defaultPort = "443"
+	}
+	h, p, ok := parseHostAndPort(u.Host, defaultPort)
+	if !ok || p != bindPort {
+		return false
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	_, match := allowed[h]
+	return match
+}
+
+func hasJSONContentType(r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "application/json")
+}
+
+func browserSecurityMiddleware(next http.Handler, bindHost, bindPort string) http.Handler {
+	allowed := allowedHostSet(bindHost)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isAllowedHostHeader(r.Host, allowed, bindPort) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if !isAllowedOriginHeader(r.Header.Get("Origin"), allowed, bindPort) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }

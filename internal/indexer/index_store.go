@@ -16,6 +16,9 @@ import (
 // or failed structural integrity checks.
 var ErrCorruptedIndex = errors.New("corrupted persisted index")
 
+// ErrIndexNotFound indicates that no persisted index exists yet for a repository.
+var ErrIndexNotFound = errors.New("no persisted index")
+
 // PersistedIndex is the on-disk index: manifest metadata plus embeddings.
 // Relationship and lexical state are rebuilt on load so IDs stay consistent
 // with the stored chunks without duplicating graph internals in the manifest.
