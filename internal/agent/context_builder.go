@@ -30,6 +30,7 @@ type ChatRequest struct {
 	Model    string         `json:"model"`
 	Messages []Message      `json:"messages"`
 	Stream   bool           `json:"stream"`
+	Think    *bool          `json:"think,omitempty"`
 	Options  map[string]any `json:"options,omitempty"`
 }
 
@@ -49,9 +50,17 @@ type HTTPClient interface {
 }
 
 type LLMClient struct {
-	BaseURL    string
-	Model      string
-	Options    map[string]any
+	BaseURL string
+	Model   string
+	Options map[string]any
+	// Think optionally sets Ollama's top-level "think" field when non-nil.
+	// Nil omits the field so model/provider defaults are never silently overridden.
+	Think *bool
+	// Timeout configures the HTTP timeout when HTTPClient is nil (0 defaults
+	// to 100s; negative values return a validation error). When HTTPClient is
+	// supplied by the caller, that client is used as-is and Timeout does not
+	// override it.
+	Timeout    time.Duration
 	HTTPClient HTTPClient
 }
 
@@ -60,7 +69,7 @@ func NewLLMClient(baseURL string, model string) *LLMClient {
 		BaseURL: baseURL,
 		Model:   model,
 		HTTPClient: &http.Client{
-			Timeout: 100 * time.Second,
+			Timeout: defaultClientHTTPTimeout,
 		},
 	}
 }
@@ -73,15 +82,23 @@ func (client *LLMClient) ChatContext(ctx context.Context, messages []Message) (s
 	if client == nil {
 		return "", fmt.Errorf("LLM client must not be nil")
 	}
+	if client.Timeout < 0 {
+		return "", fmt.Errorf("LLM client timeout must not be negative: %v", client.Timeout)
+	}
 	httpClient := client.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultClientHTTPTimeout}
+		timeout := client.Timeout
+		if timeout == 0 {
+			timeout = defaultClientHTTPTimeout
+		}
+		httpClient = &http.Client{Timeout: timeout}
 	}
 
 	requestBody := ChatRequest{
 		Model:    client.Model,
 		Messages: messages,
 		Stream:   false,
+		Think:    client.Think,
 		Options:  client.Options,
 	}
 

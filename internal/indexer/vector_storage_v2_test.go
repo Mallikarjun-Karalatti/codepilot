@@ -23,7 +23,7 @@ func TestVectorStorageV2_Float32AndFloat64RoundTrip(t *testing.T) {
 		elemBytes int
 		tol       float64
 	}{
-		{"default_float64", 0, "float64", 8, 0},
+		{"default_float32", 0, "float32", 4, 1e-6},
 		{"float32", vectorDTypeFloat32, "float32", 4, 1e-6},
 		{"float64", vectorDTypeFloat64, "float64", 8, 0},
 	} {
@@ -409,6 +409,24 @@ func TestVectorStorageV2_CorruptionAndBoundsValidation(t *testing.T) {
 		if err := f32Store.Commit(ctx, repoID, overflowState); !errors.Is(err, ErrCorruptedIndex) {
 			t.Fatalf("float32 Commit(%g) error = %v, want ErrCorruptedIndex", overflow, err)
 		}
+	}
+
+	// 12. SetVectorDType cleanly selects float64/float32 and rejects unknown values.
+	selStore := &FilesystemIndexStore{BaseDir: t.TempDir()}
+	if err := selStore.SetVectorDType("float64"); err != nil {
+		t.Fatalf("SetVectorDType(float64) error = %v", err)
+	}
+	if selStore.effectiveVectorDType() != vectorDTypeFloat64 {
+		t.Fatalf("expected float64 after SetVectorDType, got %d", selStore.effectiveVectorDType())
+	}
+	if err := selStore.SetVectorDType(""); err != nil {
+		t.Fatalf("SetVectorDType('') error = %v", err)
+	}
+	if selStore.effectiveVectorDType() != vectorDTypeFloat32 {
+		t.Fatalf("expected default float32 after reset, got %d", selStore.effectiveVectorDType())
+	}
+	if err := selStore.SetVectorDType("int8"); !errors.Is(err, ErrCorruptedIndex) {
+		t.Fatalf("SetVectorDType(int8) error = %v, want ErrCorruptedIndex", err)
 	}
 }
 

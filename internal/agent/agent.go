@@ -34,7 +34,11 @@ type CodePilotAgent struct {
 	Tools    *CodePilotTools
 	LLM      *LLMClient
 	MaxSteps int
-	Metrics  *telemetry.RuntimeMetrics
+	// MaxRunDuration caps a single Run call when ctx has no existing deadline.
+	// Zero defaults to 2m; negative values return a validation error; values
+	// above 30m are capped at 30m.
+	MaxRunDuration time.Duration
+	Metrics        *telemetry.RuntimeMetrics
 }
 
 func NewCodePilotAgent(tools *CodePilotTools, llm *LLMClient) *CodePilotAgent {
@@ -46,11 +50,12 @@ func NewCodePilotAgent(tools *CodePilotTools, llm *LLMClient) *CodePilotAgent {
 }
 
 const (
-	defaultAgentMaxSteps = 6
-	maxAgentStepsLimit   = 12
-	maxAgentGoalBytes    = 4096
-	maxObservationBytes  = 32 * 1024
-	maxAgentRunDuration  = 2 * time.Minute
+	defaultAgentMaxSteps   = 6
+	maxAgentStepsLimit     = 12
+	maxAgentGoalBytes      = 4096
+	maxObservationBytes    = 32 * 1024
+	maxAgentRunDuration    = 2 * time.Minute
+	maxAgentRunDurationCap = 30 * time.Minute
 )
 
 func (a *CodePilotAgent) systemPrompt() string {
@@ -109,10 +114,22 @@ func (a *CodePilotAgent) Run(ctx context.Context, goal string) (result *AgentRes
 		return nil, fmt.Errorf("goal exceeds maximum length of %d bytes", maxAgentGoalBytes)
 	}
 
+	if a.MaxRunDuration < 0 {
+		return nil, fmt.Errorf("agent max run duration must not be negative: %v", a.MaxRunDuration)
+	}
+
+	runDuration := a.MaxRunDuration
+	if runDuration == 0 {
+		runDuration = maxAgentRunDuration
+	}
+	if runDuration > maxAgentRunDurationCap {
+		runDuration = maxAgentRunDurationCap
+	}
+
 	runCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		runCtx, cancel = context.WithTimeout(ctx, maxAgentRunDuration)
+		runCtx, cancel = context.WithTimeout(ctx, runDuration)
 		defer cancel()
 	}
 
@@ -140,12 +157,16 @@ func (a *CodePilotAgent) Run(ctx context.Context, goal string) (result *AgentRes
 
 	for step := 1; step <= maxSteps; step++ {
 		if err := runCtx.Err(); err != nil {
-			return nil, err
+			result.Completed = false
+			result.Duration = time.Since(startTime)
+			return result, err
 		}
 
 		response, err := a.LLM.ChatContext(runCtx, messages)
 		if err != nil {
-			return nil, fmt.Errorf("step %d LLM chat failed: %w", step, err)
+			result.Completed = false
+			result.Duration = time.Since(startTime)
+			return result, fmt.Errorf("step %d LLM chat failed: %w", step, err)
 		}
 
 		thought, toolName, toolArgsJSON, isFinal := parseAgentResponse(response)

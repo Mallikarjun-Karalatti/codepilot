@@ -84,8 +84,8 @@ func TestPersistenceHardening_SuccessAndOperationOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if got.Manifest.SchemaVersion != indexStorageVersionV2 || got.Manifest.VectorDType != "float64" || got.Manifest.VectorFile == "" {
-		t.Fatalf("expected v2 float64 manifest, got %+v", got.Manifest)
+	if got.Manifest.SchemaVersion != indexStorageVersionV2 || got.Manifest.VectorDType != "float32" || got.Manifest.VectorFile == "" {
+		t.Fatalf("expected v2 float32 manifest, got %+v", got.Manifest)
 	}
 	if !reflect.DeepEqual(got.Documents, want.Documents) {
 		t.Fatalf("loaded documents mismatch:\ngot:  %+v\nwant: %+v", got.Documents, want.Documents)
