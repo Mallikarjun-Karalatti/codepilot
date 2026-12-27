@@ -54,12 +54,31 @@ export interface AgentTrace {
   finalAnswer: string;
 }
 
+export interface OperationMetrics {
+  total: number;
+  success: number;
+  errors: number;
+  sampleCount: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs: number | null;
+  p99LatencyMs: number | null;
+}
+
 export interface RepositoryStats {
   repositoryId: string;
-  filesScanned: number;
-  chunksEmbedded: number;
-  indexingTimeMs: number;
-  indexSizeBytes: number;
-  p50LatencyMs: number;
-  p99LatencyMs: number;
+  filesScanned: number | null;
+  chunksEmbedded: number | null;
+  filesUnchanged?: number | null;
+  filesIndexed?: number | null;
+  chunksTotal?: number | null;
+  indexingTimeMs: number | null;
+  indexSizeBytes: number | null;
+  sampleCount?: number;
+  p50LatencyMs: number | null;
+  p95LatencyMs?: number | null;
+  p99LatencyMs: number | null;
+  requests?: OperationMetrics;
+  retrieval?: OperationMetrics;
+  agent?: OperationMetrics;
+  tools?: OperationMetrics;
 }

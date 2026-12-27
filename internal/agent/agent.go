@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"codepilot/internal/telemetry"
 )
 
 // AgentStep records a single iteration of reasoning, tool action, and observation.
@@ -32,6 +34,7 @@ type CodePilotAgent struct {
 	Tools    *CodePilotTools
 	LLM      *LLMClient
 	MaxSteps int
+	Metrics  *telemetry.RuntimeMetrics
 }
 
 func NewCodePilotAgent(tools *CodePilotTools, llm *LLMClient) *CodePilotAgent {
@@ -85,10 +88,14 @@ Rules:
 }
 
 // Run executes the ReAct autonomous loop to achieve the given goal.
-func (a *CodePilotAgent) Run(ctx context.Context, goal string) (*AgentResult, error) {
+func (a *CodePilotAgent) Run(ctx context.Context, goal string) (result *AgentResult, err error) {
 	if a == nil {
 		return nil, fmt.Errorf("agent must not be nil")
 	}
+	runStart := time.Now()
+	defer func() {
+		a.Metrics.RecordAgentRun(time.Since(runStart), err)
+	}()
 	if a.Tools == nil {
 		return nil, fmt.Errorf("agent tools must not be nil")
 	}
@@ -123,7 +130,7 @@ func (a *CodePilotAgent) Run(ctx context.Context, goal string) (*AgentResult, er
 		{Role: "user", Content: fmt.Sprintf("Goal: %s", goal)},
 	}
 
-	result := &AgentResult{
+	result = &AgentResult{
 		Goal:  goal,
 		Steps: make([]AgentStep, 0),
 	}

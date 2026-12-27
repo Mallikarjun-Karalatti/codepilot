@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"codepilot/internal/indexer"
 	"codepilot/internal/retrieval"
+	"codepilot/internal/telemetry"
 )
 
 // ErrInvalidToolInput indicates that a caller supplied an unknown tool name,
@@ -55,6 +57,7 @@ type ToolDefinition struct {
 type CodePilotTools struct {
 	repo      *retrieval.IndexedRepository
 	retriever *retrieval.HybridEvidenceRetriever
+	Metrics   *telemetry.RuntimeMetrics
 }
 
 func NewCodePilotTools(repo *retrieval.IndexedRepository) *CodePilotTools {
@@ -668,19 +671,23 @@ func (t *CodePilotTools) Definitions() []ToolDefinition {
 }
 
 // ExecuteTool finds a registered tool by name and executes it with provided arguments.
-func (t *CodePilotTools) ExecuteTool(name string, args map[string]any) (string, error) {
+func (t *CodePilotTools) ExecuteTool(name string, args map[string]any) (output string, err error) {
 	if t == nil {
 		return "", fmt.Errorf("tools must not be nil")
 	}
+	start := time.Now()
+	defer func() {
+		t.Metrics.RecordToolCall(time.Since(start), err)
+	}()
 	for _, def := range t.Definitions() {
 		if def.Name == name {
-			res, err := def.Handler(args)
-			if err != nil {
-				return "", err
+			res, callErr := def.Handler(args)
+			if callErr != nil {
+				return "", callErr
 			}
-			data, err := json.MarshalIndent(res, "", "  ")
-			if err != nil {
-				return "", fmt.Errorf("marshal tool result for %q: %w", name, err)
+			data, marshalErr := json.MarshalIndent(res, "", "  ")
+			if marshalErr != nil {
+				return "", fmt.Errorf("marshal tool result for %q: %w", name, marshalErr)
 			}
 			return string(data), nil
 		}

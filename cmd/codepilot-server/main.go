@@ -81,6 +81,7 @@ func main() {
 	}
 
 	tools := agent.NewCodePilotTools(repo)
+	tools.Metrics = telemetry.NewRuntimeMetrics(0)
 
 	if *mcpMode {
 		server := agent.NewMCPServer(tools)
@@ -160,7 +161,115 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+func sanitizeRepositoryID(rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "repository"
+	}
+	cleaned := filepath.Clean(trimmed)
+	base := filepath.Base(cleaned)
+	if base == "" || base == "." || base == ".." || base == string(filepath.Separator) || strings.ContainsAny(base, `/\`) {
+		return "repository"
+	}
+	return base
+}
+
+func buildStatsPayload(repoPath string, repo *retrieval.IndexedRepository, metrics *telemetry.RuntimeMetrics) map[string]any {
+	snap := metrics.Snapshot()
+	var filesScanned, chunksEmbedded, filesUnchanged *int
+	var indexingTimeMs *float64
+	var filesIndexed, chunksTotal *int
+	if repo != nil {
+		fi := len(repo.Manifest.Files)
+		ct := len(repo.Chunks)
+		filesIndexed = &fi
+		chunksTotal = &ct
+		if repo.Stats.FilesScanned > 0 {
+			fs := repo.Stats.FilesScanned
+			ce := repo.Stats.ChunksEmbedded
+			fu := repo.Stats.FilesUnchanged
+			filesScanned = &fs
+			chunksEmbedded = &ce
+			filesUnchanged = &fu
+			if repo.Metrics.TotalDuration > 0 {
+				ms := float64(repo.Metrics.TotalDuration) / float64(time.Millisecond)
+				indexingTimeMs = &ms
+			}
+		}
+	}
+	return map[string]any{
+		"repositoryId":   sanitizeRepositoryID(repoPath),
+		"filesScanned":   filesScanned,
+		"chunksEmbedded": chunksEmbedded,
+		"filesUnchanged": filesUnchanged,
+		"filesIndexed":   filesIndexed,
+		"chunksTotal":    chunksTotal,
+		"indexingTimeMs": indexingTimeMs,
+		"indexSizeBytes": nil,
+		"sampleCount":    snap.Retrieval.SampleCount,
+		"p50LatencyMs":   snap.Retrieval.P50LatencyMs,
+		"p95LatencyMs":   snap.Retrieval.P95LatencyMs,
+		"p99LatencyMs":   snap.Retrieval.P99LatencyMs,
+		"requests":       snap.Requests,
+		"retrieval":      snap.Retrieval,
+		"agent":          snap.Agent,
+		"tools":          snap.Tools,
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if !r.wroteHeader {
+		r.status = code
+		r.wroteHeader = true
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
+func httpMetricsMiddleware(next http.Handler, metrics *telemetry.RuntimeMetrics) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/stats" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		d := time.Since(start)
+		metrics.RecordHTTPRequest(d, rec.status)
+		if r.URL.Path == "/api/retrieve" {
+			metrics.RecordRetrievalRequest(d, rec.status)
+		}
+	})
+}
+
 func newServerHandler(repoPath string, repo *retrieval.IndexedRepository, tools *agent.CodePilotTools, bindHost, bindPort string) http.Handler {
+	var metrics *telemetry.RuntimeMetrics
+	if tools != nil && tools.Metrics != nil {
+		metrics = tools.Metrics
+	} else {
+		metrics = telemetry.NewRuntimeMetrics(0)
+		if tools != nil {
+			tools.Metrics = metrics
+		}
+	}
 	mux := http.NewServeMux()
 
 	// 1. Workspace API
@@ -200,13 +309,7 @@ func newServerHandler(repoPath string, repo *retrieval.IndexedRepository, tools 
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(map[string]any{
-			"repositoryId":   repoPath,
-			"filesScanned":   repo.Stats.FilesScanned,
-			"chunksEmbedded": repo.Stats.ChunksEmbedded,
-			"p50LatencyMs":   2.01,
-			"p99LatencyMs":   2.25,
-		}); err != nil {
+		if err := json.NewEncoder(w).Encode(buildStatsPayload(repoPath, repo, metrics)); err != nil {
 			fmt.Fprintf(os.Stderr, "stats encode error: %v\n", err)
 		}
 	})
@@ -290,6 +393,7 @@ func newServerHandler(repoPath string, repo *retrieval.IndexedRepository, tools 
 		llm := agent.NewLLMClient("http://localhost:11434", "qwen3:8b")
 		llm.HTTPClient = &http.Client{Timeout: 120 * time.Second}
 		agentInstance := agent.NewCodePilotAgent(tools, llm)
+		agentInstance.Metrics = metrics
 		result, err := agentInstance.Run(r.Context(), req.Goal)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "agent error: %v\n", err)
@@ -359,7 +463,7 @@ func newServerHandler(repoPath string, repo *retrieval.IndexedRepository, tools 
 		})
 	}
 
-	return browserSecurityMiddleware(mux, bindHost, bindPort)
+	return browserSecurityMiddleware(httpMetricsMiddleware(mux, metrics), bindHost, bindPort)
 }
 
 func isLoopbackHost(host string) bool {
