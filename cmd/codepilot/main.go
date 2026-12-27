@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
@@ -63,15 +64,23 @@ func runCLI(ctx context.Context, args []string) error {
 		}
 		return runIndex(ctx, args[1], verbose)
 	case "ask":
-		if len(args) < 3 {
-			return fmt.Errorf("usage: codepilot ask <repository> <question>")
+		opts, rest, err := parseLLMCLIFlags("ask", args[1:], false)
+		if err != nil {
+			return err
 		}
-		return runAsk(ctx, args[1], strings.Join(args[2:], " "), verbose)
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: codepilot ask [-no-think] [-llm-timeout 120s] <repository> <question>")
+		}
+		return runAsk(ctx, rest[0], strings.Join(rest[1:], " "), verbose, opts)
 	case "agent":
-		if len(args) < 3 {
-			return fmt.Errorf("usage: codepilot agent <repository> <goal>")
+		opts, rest, err := parseLLMCLIFlags("agent", args[1:], true)
+		if err != nil {
+			return err
 		}
-		return runAgent(ctx, args[1], strings.Join(args[2:], " "), verbose)
+		if len(rest) < 2 {
+			return fmt.Errorf("usage: codepilot agent [-no-think] [-llm-timeout 120s] [-agent-timeout 2m] <repository> <goal>")
+		}
+		return runAgent(ctx, rest[0], strings.Join(rest[1:], " "), verbose, opts)
 	case "tool":
 		if len(args) < 3 {
 			return fmt.Errorf("usage: codepilot tool <repository> <tool_name> [args_json]")
@@ -113,8 +122,10 @@ func printUsage() {
 
 Usage:
   codepilot index [--verbose] <repository>     Incrementally index a repository
-  codepilot ask <repository> <question>        Ask a source-grounded question
-  codepilot agent <repository> <goal>          Run autonomous multi-step reasoning agent
+  codepilot ask [-no-think] [-llm-timeout 120s] <repository> <question>
+                                               Ask a source-grounded question
+  codepilot agent [-no-think] [-llm-timeout 120s] [-agent-timeout 2m] <repository> <goal>
+                                               Run autonomous multi-step reasoning agent
   codepilot tool <repository> <name> [args]    Directly run a deterministic intelligence tool
   codepilot eval <repository>                  Run retrieval evaluation & regression gate
   codepilot mcp <repository>                   Start stdio Model Context Protocol (MCP) server
@@ -154,7 +165,46 @@ func runIndex(ctx context.Context, root string, verbose bool) error {
 	return nil
 }
 
-func runAsk(ctx context.Context, root, question string, verbose bool) error {
+type llmCLIOptions struct {
+	noThink      bool
+	llmTimeout   time.Duration
+	agentTimeout time.Duration
+}
+
+func parseLLMCLIFlags(name string, args []string, includeAgentTimeout bool) (llmCLIOptions, []string, error) {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	var opts llmCLIOptions
+	fs.BoolVar(&opts.noThink, "no-think", false, "explicitly send think:false to Ollama")
+	fs.DurationVar(&opts.llmTimeout, "llm-timeout", 120*time.Second, "per-request HTTP timeout for LLM calls")
+	if includeAgentTimeout {
+		fs.DurationVar(&opts.agentTimeout, "agent-timeout", 2*time.Minute, "overall timeout for an agent run")
+	}
+	if err := fs.Parse(args); err != nil {
+		return llmCLIOptions{}, nil, err
+	}
+	if opts.llmTimeout <= 0 {
+		return llmCLIOptions{}, nil, fmt.Errorf("-llm-timeout must be positive: %v", opts.llmTimeout)
+	}
+	if includeAgentTimeout && opts.agentTimeout <= 0 {
+		return llmCLIOptions{}, nil, fmt.Errorf("-agent-timeout must be positive: %v", opts.agentTimeout)
+	}
+	return opts, fs.Args(), nil
+}
+
+func configureCLILLMClient(opts llmCLIOptions) *agent.LLMClient {
+	llm := &agent.LLMClient{
+		BaseURL:    "http://localhost:11434",
+		Model:      "qwen3:8b",
+		HTTPClient: &http.Client{Timeout: opts.llmTimeout},
+	}
+	if opts.noThink {
+		think := false
+		llm.Think = &think
+	}
+	return llm
+}
+
+func runAsk(ctx context.Context, root, question string, verbose bool, opts llmCLIOptions) error {
 	store, err := indexer.NewFilesystemIndexStore("")
 	if err != nil {
 		return err
@@ -173,8 +223,7 @@ func runAsk(ctx context.Context, root, question string, verbose bool) error {
 	if !ok {
 		return fmt.Errorf("embedding client is required to count tokens")
 	}
-	llm := agent.NewLLMClient("http://localhost:11434", "qwen3:8b")
-	llm.HTTPClient = &http.Client{Timeout: 120 * time.Second}
+	llm := configureCLILLMClient(opts)
 	assistant, err := agent.NewCodeAssistant(repo, llm, embedder, 2048)
 	if err != nil {
 		return err
@@ -187,7 +236,7 @@ func runAsk(ctx context.Context, root, question string, verbose bool) error {
 	return nil
 }
 
-func runAgent(ctx context.Context, root, goal string, verbose bool) error {
+func runAgent(ctx context.Context, root, goal string, verbose bool, opts llmCLIOptions) error {
 	store, err := indexer.NewFilesystemIndexStore("")
 	if err != nil {
 		return err
@@ -204,27 +253,28 @@ func runAgent(ctx context.Context, root, goal string, verbose bool) error {
 	}
 
 	tools := agent.NewCodePilotTools(repo)
-	llm := agent.NewLLMClient("http://localhost:11434", "qwen3:8b")
-	llm.HTTPClient = &http.Client{Timeout: 120 * time.Second}
+	llm := configureCLILLMClient(opts)
 	agentInstance := agent.NewCodePilotAgent(tools, llm)
+	agentInstance.MaxRunDuration = opts.agentTimeout
 
 	fmt.Printf("Starting CodePilot Agent for goal: %q\n\n", goal)
 	res, err := agentInstance.Run(ctx, goal)
+	if res != nil {
+		for _, step := range res.Steps {
+			fmt.Printf("[Step %d]\n", step.StepNumber)
+			if step.Thought != "" {
+				fmt.Printf("Thought: %s\n", step.Thought)
+			}
+			if step.ToolName != "" {
+				fmt.Printf("Action: %s(%s)\n", step.ToolName, step.ToolArgs)
+			}
+			if step.Observation != "" {
+				fmt.Printf("Observation:\n%s\n\n", step.Observation)
+			}
+		}
+	}
 	if err != nil {
 		return err
-	}
-
-	for _, step := range res.Steps {
-		fmt.Printf("[Step %d]\n", step.StepNumber)
-		if step.Thought != "" {
-			fmt.Printf("Thought: %s\n", step.Thought)
-		}
-		if step.ToolName != "" {
-			fmt.Printf("Action: %s(%s)\n", step.ToolName, step.ToolArgs)
-		}
-		if step.Observation != "" {
-			fmt.Printf("Observation:\n%s\n\n", step.Observation)
-		}
 	}
 
 	fmt.Printf("Final Answer:\n%s\n\n(Duration: %v, Completed: %t)\n", res.Answer, res.Duration.Round(time.Millisecond), res.Completed)
