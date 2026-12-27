@@ -8,7 +8,9 @@
 
 **Documentation:**
 - [HTTP API & MCP Reference](docs/api-and-mcp.md)
-- [Benchmarks & Methodology (G3.4 Baselines)](docs/benchmarks.md)
+- [Benchmarks & Methodology (G3.4 & Phase 4.2)](docs/benchmarks.md)
+- [Real-World Retrieval & Agent Evaluation (Phase 4.3)](docs/evaluation.md)
+- [Phase 4.4 Production-Readiness Report](docs/phase44-report.md)
 - [Security Boundaries & Known Limitations](docs/security-and-limitations.md)
 
 ---
@@ -17,7 +19,7 @@
 
 ```text
 codepilot/
-├── .github/workflows/ci.yml  # GitHub Actions CI (configured; not yet run remotely)
+├── .github/workflows/ci.yml  # GitHub Actions CI (Go 1.26.4 & Node 22; passing on main)
 ├── cmd/
 │   ├── codepilot/            # CLI (index, ask, agent, tool, eval, mcp, ui)
 │   └── codepilot-server/     # HTTP API, web console & MCP stdio daemon
@@ -72,21 +74,25 @@ CodeChunker (go/parser + go/ast; extracts struct, function, and method only)
 Concurrent Embedder (Ollama qwen3-embedding, 4096-dim by default)
         │
         ▼
-FilesystemIndexStore (atomic write -> Sync -> Close -> Rename -> syncDir,
-                      exclusive index.lock, stale temp cleanup >= 1h)
+FilesystemIndexStore (schema v2: index.json metadata + immutable
+                      vectors.<32-hex>.bin sidecars, float32 default /
+                      float64 selectable via SetVectorDType,
+                      two-phase write -> Sync -> Close -> Rename -> syncDir,
+                      exclusive advisory index.lock, safe GC & stale temp cleanup)
         │
         ▼
 Retrieval & Graph Engine
-  ├── Dense Cosine Vector Search (linear scan over stored float64 vectors)
+  ├── Dense Cosine Vector Search (linear scan; loaded into []float64 in memory)
   ├── Lexical Scorer (weighted token overlap: name=5, parent=2, text=1;
-  │                   re-tokenizes chunks per query)
+  │                   precomputed immutable inverted postings in LexicalIndex)
+  ├── Optional Pre-Fusion Abstention (MinSemanticScore, default 0 / disabled)
   ├── RRF Fusion (k = 60)
   ├── 1-Hop Relationship Graph (parent struct + caller/callee links)
   └── DirectFirst Evidence Selector (MaxChunks = 5)
         │
         ▼
 Unified Interfaces (shared RuntimeMetrics collector)
-  ├── CLI (cmd/codepilot)
+  ├── CLI (cmd/codepilot; configurable -no-think, -llm-timeout, -agent-timeout)
   ├── HTTP API & Web Console (cmd/codepilot-server, loopback 127.0.0.1:8080)
   └── MCP Server over stdio (protocol 2024-11-05)
 ```
@@ -138,10 +144,10 @@ Global flag: `--verbose` (or `-v`) enables structured JSON logging to `stderr`.
 ./bin/codepilot index [--verbose] /path/to/repository
 
 # Ask a source-grounded question
-./bin/codepilot ask /path/to/repository "How are HTTP routes registered and handled?"
+./bin/codepilot ask [-no-think] [-llm-timeout 120s] /path/to/repository "How are HTTP routes registered and handled?"
 
-# Run autonomous multi-step ReAct agent (default max steps: 6, cap: 12)
-./bin/codepilot agent /path/to/repository "Find where tokens are verified"
+# Run autonomous multi-step ReAct agent (default max steps: 6, cap: 12; preserves partial traces on timeout/error)
+./bin/codepilot agent [-no-think] [-llm-timeout 120s] [-agent-timeout 2m] /path/to/repository "Find where tokens are verified"
 
 # Execute a deterministic tool directly (arguments must be JSON)
 ./bin/codepilot tool /path/to/repository list_files
@@ -183,27 +189,30 @@ Global flag: `--verbose` (or `-v`) enables structured JSON logging to `stderr`.
 
 ---
 
-## Benchmarks (G3.4 Verified Baselines)
+## Benchmarks & Real-World Evaluation
 
-Measured on **Apple M3 (8 cores, 16 GiB RAM, `darwin/arm64`, Go `1.26.4`)** using **deterministic mock embedder (`dim=4096`) and mock LLM** — no live Ollama inference was measured in G3.4. See [docs/benchmarks.md](docs/benchmarks.md) for full tables, commands, and methodology.
+### Performance Progress (Mock Embedder `dim=4096`, `Apple M3`, `darwin/arm64`, Go `1.26.4`)
 
-| Category | Dataset | Measured Range (`-count=3`) | Allocs / op |
-| :--- | :--- | ---: | ---: |
-| Cold index | Synthetic `50` files / `200` chunks (mock) | `62.4–82.7 ms` (`16.58 MiB` JSON) | `12,166–12,188` |
-| Cold index | Synthetic `500` files / `2,000` chunks (mock) | `689.5–796.8 ms` (`165.8 MiB` JSON) | `118,574–118,631` |
-| Incremental unchanged | Synthetic `500` files / `2,000` chunks (mock) | `1,277–1,322 ms` | `59,490–59,493` |
-| Real repo cold index | `codepilot` (`30` files / `317` chunks, mock) | `97.0–99.7 ms` (`26.48 MiB` JSON) | `88,926–88,931` |
-| Retrieval `semantic_top5` | Synthetic `200` files / `800` chunks (mock) | `3.45–3.52 ms` | `5` |
-| Retrieval `lexical_top5` | Synthetic `200` files / `800` chunks (mock) | `5.31–5.54 ms` | `42,958` |
-| Retrieval `hybrid_top5` | Synthetic `200` files / `800` chunks (mock) | `8.85–8.90 ms` | `42,987–43,004` |
-| Tool `find_symbol` | Synthetic `50` files / `200` chunks (mock) | `8.9–10.4 µs` | `229` |
-| Tool `search_code` | Synthetic `50` files / `200` chunks (mock) | `2.16–2.17 ms` | `10,869` |
-| Agent 2-step orchestration | Synthetic `50` files / `200` chunks (mock LLM) | `24.3–24.7 µs` | `410` |
+Mock-model timings isolate indexing/retrieval/orchestration overhead and are **not** live Ollama inference latencies. See [docs/benchmarks.md](docs/benchmarks.md) for full tables and reproduction commands.
 
-**Key baseline findings (not yet optimized):**
-- **Lexical scoring** accounts for an *estimated* ~60–61% of mock hybrid retrieval latency (comparing standalone `lexical_top5` vs `hybrid_top5`, not a CPU profile) because `LexicalScorer.Score` re-tokenizes every chunk per query.
-- **JSON `float64` vector storage** (`~83 KiB/chunk` at `dim=4096`) dominates indexing I/O when embedding latency is zero, making unchanged incremental runs slower than cold indexing under a mock embedder. With real Ollama embedding latencies, avoiding re-embedding dominates total wall time.
-- The `~24.5 µs` agent result measures **mock orchestration overhead only**, not real LLM inference latency.
+- **Phase 4.1 — Precomputed Lexical Inverted Postings (`200` files / `800` chunks):**
+  - `lexical_top5`: `5.31–5.54 ms` / `42,958 allocs` → **`8.17–10.38 µs` / `26 allocs`** (~530–650× faster, ~1,652× fewer allocs)
+  - `hybrid_top5`: `8.85–8.90 ms` / `~43,000 allocs` → **`3.42–3.49 ms` / `55 allocs`** (~2.55× faster, ~782× fewer allocs)
+  - `tool_search_code`: `2.16–2.17 ms` / `10,869 allocs` → **`0.88–0.89 ms` / `88 allocs`** (~2.45× faster)
+- **Phase 4.2 — Generation-Based Binary Vector Storage v2 (`float64` measured vs G3.4 v1 JSON):**
+  - `500` files / `2,000` chunks total disk: `165.8 MiB` JSON → **`63.03 MiB`** (`0.53 MiB` meta + `62.50 MiB` bin, ~2.63× smaller)
+  - `500` files `incremental_unchanged`: `1,277–1,322 ms` → **`51.1–59.9 ms`** (~23–25× faster)
+  - Real `codepilot` repo (`31` / `333`): `26.48 MiB` JSON → **`10.71 MiB`** (`0.30 MiB` meta + `10.41 MiB` bin, ~2.47× smaller)
+- **Phase 4.4 — `float32` Default Switch:** cuts `vectors.<32-hex>.bin` sidecars ~50% further (`16 KiB`/chunk vs `32 KiB`/chunk at `dim=4096`). Full `float64` write precision remains selectable via `(*FilesystemIndexStore).SetVectorDType("float64")`.
+
+### Real-World Retrieval & Agent Evaluation (Phase 4.3, Live Ollama)
+
+Evaluated on 3 pinned Go repositories (`gorilla/mux`, `codepilot` self-eval labelled separately, `uber-go/zap`; 99 files, 1,126 chunks, 66 frozen queries with strict `(source_file, name)` matching). See [docs/evaluation.md](docs/evaluation.md) and [docs/phase44-report.md](docs/phase44-report.md).
+
+- **External repos (`mux` + `zap`, `hybrid_full`):** `R@1=0.498`, `R@3=0.688`, `R@5=0.808`, `MRR=0.747`, `Neg>0=100%` (before opt-in `MinSemanticScore`).
+- **Weakest category:** external `behavior` scored `R@1=0.000`, `R@3=0.250`, `R@5=0.417`, `MRR=0.186` (diagnosed read-only in [docs/phase44-report.md](docs/phase44-report.md): stripped Go doc comments, struct-beats-method ranking, RRF dilution, vocabulary mismatch).
+- **`float32` vs `float64`:** `0` ranking diffs and identical metrics across all 1,126 real `qwen3-embedding:latest` chunks and 66 queries (empirical evidence on 3 Go repos / 1 model, not a universal guarantee).
+- **Live `qwen3:8b` agent baseline:** `3/12` completed with exact citations and zero unsupported claims; `9/12` failed due to execution timeouts under default `100s`/`2m` thinking-model latencies (Phase 4.4 added `-no-think`, `-llm-timeout`, `-agent-timeout`, and partial trace preservation).
 
 ---
 
@@ -236,7 +245,7 @@ go build -o bin/codepilot-server ./cmd/codepilot-server
 - `make ui-build` runs `npm install` rather than `npm ci`.
 - `make clean` removes `web/dist/`, which is tracked in git.
 
-**CI status:** [.github/workflows/ci.yml](.github/workflows/ci.yml) is configured for pushes and pull requests to `main` (Go `go.mod` version + formatting, vet, tests, race tests, builds; Node `22` `npm ci && npm run build`), with `permissions: contents: read`. It has **not yet been verified through a remote GitHub Actions run**.
+**CI status:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs on pushes and pull requests to `main` (Go `go.mod` version + formatting, vet, tests, race tests, builds; Node `22` `npm ci && npm run build`) with `permissions: contents: read`. Verified green across PR #1–#5 on GitHub Actions; updated to Node 24-native action versions (`actions/checkout@v5`, `actions/setup-go@v6`, `actions/setup-node@v5`) in Phase 4.5.
 
 ---
 
@@ -246,5 +255,6 @@ go build -o bin/codepilot-server ./cmd/codepilot-server
 - Scanner, reader, and `read_file` enforce repository confinement via `os.OpenRoot` and require regular files before `open(2)`. Legacy custom `FileHasher` implementations (without `BytesHasher`) are not root-confined.
 - Go chunking extracts `struct`, `function`, and `method` declarations only (no interfaces, aliases, consts/vars, or comments).
 - MCP was validated via a **real compiled `codepilot-server -mcp` subprocess and protocol-level stdio client** (not externally validated with MCP Inspector).
+- A demo recording has not been captured in-repository.
 
 See [docs/security-and-limitations.md](docs/security-and-limitations.md) for the complete list (note: the earlier `vite`/`semver` advisories in `web/package-lock.json` were patched in `ff38441`; `npm audit` reports `0` vulnerabilities).
