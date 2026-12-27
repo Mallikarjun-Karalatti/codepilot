@@ -105,6 +105,21 @@ func findRepoRoot(tb testing.TB) string {
 	}
 }
 
+func measureIndexDiskBytes(repoDir string) (totalBytes, metaBytes int64) {
+	if fi, err := os.Stat(filepath.Join(repoDir, "index.json")); err == nil {
+		metaBytes = fi.Size()
+		totalBytes += fi.Size()
+	}
+	if matches, err := filepath.Glob(filepath.Join(repoDir, "vectors.*.bin")); err == nil {
+		for _, path := range matches {
+			if fi, statErr := os.Stat(path); statErr == nil {
+				totalBytes += fi.Size()
+			}
+		}
+	}
+	return totalBytes, metaBytes
+}
+
 // BenchmarkG34_ColdVsIncrementalIndexing measures cold indexing, zero-work
 // incremental indexing, and 1-file-modified incremental indexing across
 // synthetic Go repository sizes (mock embedder, dim=4096 matching default config).
@@ -121,7 +136,7 @@ func BenchmarkG34_ColdVsIncrementalIndexing(b *testing.B) {
 			b.ReportAllocs()
 
 			var totalChunks int64
-			var lastDiskBytes int64
+			var lastDiskBytes, lastMetaBytes int64
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				storeDir := b.TempDir()
@@ -136,9 +151,7 @@ func BenchmarkG34_ColdVsIncrementalIndexing(b *testing.B) {
 				}
 				totalChunks += int64(len(state.Chunks))
 				if repoID, idErr := indexer.CanonicalRepositoryID(rootDir); idErr == nil {
-					if fi, statErr := os.Stat(filepath.Join(storeDir, repoID, "index.json")); statErr == nil {
-						lastDiskBytes = fi.Size()
-					}
+					lastDiskBytes, lastMetaBytes = measureIndexDiskBytes(filepath.Join(storeDir, repoID))
 				}
 			}
 			b.StopTimer()
@@ -148,6 +161,7 @@ func BenchmarkG34_ColdVsIncrementalIndexing(b *testing.B) {
 				b.ReportMetric(float64(totalChunks)/sec, "chunks/s")
 			}
 			b.ReportMetric(float64(lastDiskBytes)/(1024*1024), "index_MiB")
+			b.ReportMetric(float64(lastMetaBytes)/(1024*1024), "meta_MiB")
 		})
 
 		b.Run(fmt.Sprintf("files=%d/incremental_unchanged", fileCount), func(b *testing.B) {
@@ -237,7 +251,7 @@ func BenchmarkG34_RealRepoColdIndex(b *testing.B) {
 
 	b.ReportAllocs()
 	var files, chunks int
-	var indexBytes int64
+	var indexBytes, metaBytes int64
 	var heapLive uint64
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -254,9 +268,7 @@ func BenchmarkG34_RealRepoColdIndex(b *testing.B) {
 		files = state.Stats.FilesScanned
 		chunks = len(state.Chunks)
 		if repoID, idErr := indexer.CanonicalRepositoryID(repoRoot); idErr == nil {
-			if fi, statErr := os.Stat(filepath.Join(storeDir, repoID, "index.json")); statErr == nil {
-				indexBytes = fi.Size()
-			}
+			indexBytes, metaBytes = measureIndexDiskBytes(filepath.Join(storeDir, repoID))
 		}
 		var ms runtime.MemStats
 		runtime.GC()
@@ -267,6 +279,7 @@ func BenchmarkG34_RealRepoColdIndex(b *testing.B) {
 	b.ReportMetric(float64(files), "files")
 	b.ReportMetric(float64(chunks), "chunks")
 	b.ReportMetric(float64(indexBytes)/(1024*1024), "index_MiB")
+	b.ReportMetric(float64(metaBytes)/(1024*1024), "meta_MiB")
 	b.ReportMetric(float64(heapLive)/(1024*1024), "heap_MiB")
 }
 

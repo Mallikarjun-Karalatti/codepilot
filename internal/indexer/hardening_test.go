@@ -136,7 +136,7 @@ func TestFilesystemIndexStore_StaleTempFileIgnoredOnLoad(t *testing.T) {
 			SchemaVersion: indexSchemaVersion,
 			RepositoryID:  repoID,
 		},
-		Documents: []CodeDocument{{Chunk: CodeChunk{ID: 1, Name: "Stable"}}},
+		Documents: []CodeDocument{{Chunk: CodeChunk{ID: 1, Name: "Stable"}, Embedding: []float64{1, 0, 0, 0}}},
 	}
 	if err := store.Commit(ctx, repoID, state); err != nil {
 		t.Fatalf("Commit() error = %v", err)
@@ -190,7 +190,7 @@ func TestFilesystemIndexStore_ConcurrentCommitsAndLoads(t *testing.T) {
 						},
 					},
 					Documents: []CodeDocument{
-						{Chunk: CodeChunk{ID: 1, SourceFile: "main.go", Name: fmt.Sprintf("Fn_%d_%d", id, i)}},
+						{Chunk: CodeChunk{ID: 1, SourceFile: "main.go", Name: fmt.Sprintf("Fn_%d_%d", id, i)}, Embedding: []float64{1, 0, 0, 0}},
 					},
 				}
 				if err := store.Commit(ctx, repoID, state); err != nil {

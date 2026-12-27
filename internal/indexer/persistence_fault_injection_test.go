@@ -192,16 +192,21 @@ func TestPersistenceFaultInjection_AllScenarios(t *testing.T) {
 		rootDir, repoID, storeDir, _ := newFaultTestRepo(t, v1Source)
 		updateRepoFile(t, rootDir, v2Source)
 
-		var renamed bool
+		var renamedManifest bool
 		faultStore := &FilesystemIndexStore{
 			BaseDir: storeDir,
 			ops: &storeOps{
 				rename: func(oldPath, newPath string) error {
-					renamed = true
+					if filepath.Base(newPath) == "index.json" {
+						renamedManifest = true
+					}
 					return os.Rename(oldPath, newPath)
 				},
 				syncDir: func(_ string) error {
-					return errSimulatedCrash
+					if renamedManifest {
+						return errSimulatedCrash
+					}
+					return nil
 				},
 			},
 		}
@@ -209,8 +214,8 @@ func TestPersistenceFaultInjection_AllScenarios(t *testing.T) {
 		if _, err := faultIdx.Index(ctx, rootDir); !errors.Is(err, errSimulatedCrash) {
 			t.Fatalf("expected errSimulatedCrash, got %v", err)
 		}
-		if !renamed {
-			t.Fatal("expected rename to complete before injected syncDir crash")
+		if !renamedManifest {
+			t.Fatal("expected manifest rename to complete before injected syncDir crash")
 		}
 
 		// Expected: v2 index.json is complete and valid (write+sync+close+rename completed), zero temp files left.

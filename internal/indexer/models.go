@@ -42,7 +42,7 @@ type Document struct {
 // CodeDocument binds a CodeChunk to its dense vector representation.
 type CodeDocument struct {
 	Chunk     CodeChunk `json:"chunk"`
-	Embedding []float64 `json:"embedding"`
+	Embedding []float64 `json:"embedding,omitempty"`
 }
 
 // CodeSearchResult represents an embedded search result.

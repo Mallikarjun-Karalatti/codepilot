@@ -335,11 +335,17 @@ func TestPersistenceG32_LoadConfigMismatchAndEmbeddingValidation(t *testing.T) {
 		t.Fatalf("Load() with new matching config failed: %v", err)
 	}
 
-	// Tampered embedding vector length rejected as ErrCorruptedIndex on Load().
+	// Tampered v1 inline embedding vector length rejected as ErrCorruptedIndex on Load().
 	persisted, err := store.Load(ctx, repoID)
 	if err != nil {
 		t.Fatalf("store.Load() error = %v", err)
 	}
+	persisted.Manifest.SchemaVersion = indexStorageVersionV1
+	persisted.Manifest.VectorFile = ""
+	persisted.Manifest.VectorSHA256 = ""
+	persisted.Manifest.VectorDType = ""
+	persisted.Manifest.VectorDim = 0
+	persisted.Manifest.VectorCount = 0
 	persisted.Documents[0].Embedding = []float64{0.1, 0.2}
 	raw, err := json.Marshal(persisted)
 	if err != nil {
@@ -349,7 +355,7 @@ func TestPersistenceG32_LoadConfigMismatchAndEmbeddingValidation(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 	if _, err := okNewIdx.Load(ctx, rootDir); !errors.Is(err, ErrCorruptedIndex) {
-		t.Fatalf("Load() with wrong vector length error = %v, want ErrCorruptedIndex", err)
+		t.Fatalf("Load() with wrong v1 vector length error = %v, want ErrCorruptedIndex", err)
 	}
 
 	// Non-finite embedding value rejected as ErrCorruptedIndex on Load().

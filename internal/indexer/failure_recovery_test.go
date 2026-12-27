@@ -245,7 +245,7 @@ func TestFailureRecovery_InterruptedPersistenceAtomicRename(t *testing.T) {
 			RepositoryID:  repoID,
 		},
 		Documents: []CodeDocument{
-			{Chunk: CodeChunk{ID: 1, Name: "Initial"}},
+			{Chunk: CodeChunk{ID: 1, Name: "Initial"}, Embedding: []float64{1, 0, 0, 0}},
 		},
 	}
 

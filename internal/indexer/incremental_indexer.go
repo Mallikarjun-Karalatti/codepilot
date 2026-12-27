@@ -258,7 +258,12 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		defer unlock()
 	}
 
-	prev, err := idx.Store.Load(ctx, repoID)
+	var prev *PersistedIndex
+	if isFSStore {
+		prev, err = fsStore.loadUnlocked(ctx, repoID)
+	} else {
+		prev, err = idx.Store.Load(ctx, repoID)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("load persisted index: %w", err)
 	}
@@ -751,12 +756,16 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 
 	persistStart := time.Now()
-	if isUnchangedManifest(prev, changeSet, stats, fingerprint, files) {
+	if isUnchangedManifest(prev, changeSet, stats, fingerprint, files) && (!isFSStore || prev.Manifest.SchemaVersion == indexStorageVersionV2) {
 		manifest = prev.Manifest
 	} else {
 		state := &PersistedIndex{Manifest: manifest, Documents: documents}
 		if isFSStore {
-			err = fsStore.commitUnlocked(ctx, repoID, state)
+			var committedManifest RepositoryManifest
+			committedManifest, err = fsStore.commitUnlocked(ctx, repoID, state)
+			if err == nil {
+				manifest = committedManifest
+			}
 		} else {
 			err = idx.Store.Commit(ctx, repoID, state)
 		}
@@ -879,7 +888,7 @@ func isUnchangedManifest(
 	if stats.FilesAdded != 0 || stats.FilesModified != 0 || stats.FilesDeleted != 0 {
 		return false
 	}
-	if prev.Manifest.SchemaVersion != indexSchemaVersion || prev.Manifest.IndexConfigFingerprint != fingerprint {
+	if (prev.Manifest.SchemaVersion != indexStorageVersionV1 && prev.Manifest.SchemaVersion != indexStorageVersionV2) || prev.Manifest.IndexConfigFingerprint != fingerprint {
 		return false
 	}
 	if len(files) != len(prev.Manifest.Files) {

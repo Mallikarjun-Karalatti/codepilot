@@ -43,11 +43,22 @@ type IndexStore interface {
 	Commit(ctx context.Context, repositoryID string, state *PersistedIndex) error
 }
 
-// FilesystemIndexStore keeps one index.json per repository under BaseDir.
+// FilesystemIndexStore keeps index.json (metadata) and immutable generation
+// vector sidecars (vectors.<gen>.bin) per repository under BaseDir.
+// Reader/GC coordination relies on the advisory index.lock file; external
+// readers that bypass LockRepository are outside this guarantee.
 type FilesystemIndexStore struct {
 	BaseDir string
 
-	ops *storeOps
+	ops         *storeOps
+	vectorDType uint8 // 0 defaults to vectorDTypeFloat64
+}
+
+func (s *FilesystemIndexStore) effectiveVectorDType() uint8 {
+	if s != nil && s.vectorDType != 0 {
+		return s.vectorDType
+	}
+	return vectorDTypeFloat64
 }
 
 type storeOps struct {
@@ -155,9 +166,31 @@ func isTempIndexFileName(name string) bool {
 	if strings.ContainsAny(name, `/\`+"\x00") {
 		return false
 	}
+	if isVectorTempFileName(name) {
+		return true
+	}
 	return strings.HasPrefix(name, "index.json.") &&
 		strings.HasSuffix(name, ".tmp") &&
 		len(name) > len("index.json..tmp")
+}
+
+func cleanupUnreferencedVectorFilesUnlocked(dir, activeVectorFile string, removeFn func(string) error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isVectorFileName(name) || name == activeVectorFile {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		info, err := os.Lstat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		_ = removeFn(fullPath)
+	}
 }
 
 func resolveStaleTempAge(minAge time.Duration) (time.Duration, error) {
@@ -328,12 +361,13 @@ func ValidatePersistedIndex(expectedRepoID string, state *PersistedIndex) error 
 	if state == nil {
 		return fmt.Errorf("%w: persisted index is nil", ErrCorruptedIndex)
 	}
-	if state.Manifest.SchemaVersion != indexSchemaVersion {
+	if state.Manifest.SchemaVersion != indexStorageVersionV1 && state.Manifest.SchemaVersion != indexStorageVersionV2 {
 		return fmt.Errorf(
-			"%w: unsupported schema version %d (want %d)",
+			"%w: unsupported schema version %d (want %d or %d)",
 			ErrCorruptedIndex,
 			state.Manifest.SchemaVersion,
-			indexSchemaVersion,
+			indexStorageVersionV1,
+			indexStorageVersionV2,
 		)
 	}
 	if state.Manifest.RepositoryID == "" {
@@ -386,7 +420,29 @@ func (s *FilesystemIndexStore) Load(ctx context.Context, repositoryID string) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(s.repoDir(repositoryID), "index.json")
+	dir := s.repoDir(repositoryID)
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat index dir %q: %w", dir, err)
+	}
+
+	unlock, err := s.LockRepository(ctx, repositoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	return s.loadUnlocked(ctx, repositoryID)
+}
+
+func (s *FilesystemIndexStore) loadUnlocked(ctx context.Context, repositoryID string) (*PersistedIndex, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dir := s.repoDir(repositoryID)
+	path := filepath.Join(dir, "index.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -407,6 +463,46 @@ func (s *FilesystemIndexStore) Load(ctx context.Context, repositoryID string) (*
 	}
 	if err := ValidatePersistedIndex(repositoryID, &state); err != nil {
 		return nil, fmt.Errorf("validate index %q: %w", path, err)
+	}
+	if state.Manifest.SchemaVersion == indexStorageVersionV2 {
+		if len(state.Documents) == 0 {
+			if state.Manifest.VectorFile != "" ||
+				state.Manifest.VectorSHA256 != "" ||
+				state.Manifest.VectorDType != "" ||
+				state.Manifest.VectorDim != 0 ||
+				state.Manifest.VectorCount != 0 {
+				return nil, fmt.Errorf("%w: unexpected vector metadata for empty document set", ErrCorruptedIndex)
+			}
+			return &state, nil
+		}
+		if state.Manifest.VectorCount != len(state.Documents) {
+			return nil, fmt.Errorf(
+				"%w: vector_count %d does not match document count %d",
+				ErrCorruptedIndex,
+				state.Manifest.VectorCount,
+				len(state.Documents),
+			)
+		}
+		rootFS, err := os.OpenRoot(dir)
+		if err != nil {
+			return nil, fmt.Errorf("open index dir %q: %w", dir, err)
+		}
+		defer rootFS.Close()
+
+		rows, err := decodeVectorFile(
+			rootFS,
+			state.Manifest.VectorFile,
+			state.Manifest.VectorSHA256,
+			state.Manifest.VectorDType,
+			state.Manifest.VectorDim,
+			state.Manifest.VectorCount,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("load vectors for %q: %w", path, err)
+		}
+		for i := range state.Documents {
+			state.Documents[i].Embedding = rows[i]
+		}
 	}
 	return &state, nil
 }
@@ -431,28 +527,21 @@ func (s *FilesystemIndexStore) Commit(ctx context.Context, repositoryID string, 
 	}
 	defer unlock()
 
-	return s.commitUnlocked(ctx, repositoryID, state)
+	_, err = s.commitUnlocked(ctx, repositoryID, state)
+	return err
 }
 
-func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID string, state *PersistedIndex) (retErr error) {
+func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID string, state *PersistedIndex) (committedManifest RepositoryManifest, retErr error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return RepositoryManifest{}, err
 	}
 	if err := ValidatePersistedIndex(repositoryID, state); err != nil {
-		return fmt.Errorf("validate index before commit: %w", err)
+		return RepositoryManifest{}, fmt.Errorf("validate index before commit: %w", err)
 	}
 
 	dir := s.repoDir(repositoryID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create index dir %q: %w", dir, err)
-	}
-
-	data, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("encode index: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
+		return RepositoryManifest{}, fmt.Errorf("create index dir %q: %w", dir, err)
 	}
 
 	writeFn := (*os.File).Write
@@ -478,12 +567,120 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 		}
 	}
 
+	// Build a non-mutating v2 view of state for persistence.
+	v2Manifest := state.Manifest
+	v2Manifest.SchemaVersion = indexStorageVersionV2
+	v2Manifest.VectorFile = ""
+	v2Manifest.VectorSHA256 = ""
+	v2Manifest.VectorDType = ""
+	v2Manifest.VectorDim = 0
+	v2Manifest.VectorCount = 0
+
+	v2Docs := make([]CodeDocument, len(state.Documents))
+	for i, doc := range state.Documents {
+		v2Docs[i] = CodeDocument{Chunk: doc.Chunk}
+	}
+
+	var vecFinal string
+	vecCreated := false
+	committed := false
+	// Deferred rollback and temp-file cleanup call os.Remove directly,
+	// matching the index.json temp cleanup path, and bypass ops.remove hooks.
+	defer func() {
+		if vecCreated && !committed {
+			if rmErr := os.Remove(vecFinal); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove uncommitted vector file %q: %w", vecFinal, rmErr))
+			}
+		}
+	}()
+
+	if len(state.Documents) > 0 {
+		dtype := s.effectiveVectorDType()
+		dtypeName, _, err := vectorDTypeName(dtype)
+		if err != nil {
+			return RepositoryManifest{}, err
+		}
+		vecBytes, vecSHA, dim, err := encodeVectorFile(state.Documents, dtype)
+		if err != nil {
+			return RepositoryManifest{}, fmt.Errorf("encode vector file: %w", err)
+		}
+		vecName, err := generateVectorFileName()
+		if err != nil {
+			return RepositoryManifest{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return RepositoryManifest{}, err
+		}
+
+		vecTmpFile, err := os.CreateTemp(dir, "vectors.*.tmp")
+		if err != nil {
+			return RepositoryManifest{}, fmt.Errorf("create temp vector file in %q: %w", dir, err)
+		}
+		vecTmp := vecTmpFile.Name()
+		vecClosed := false
+		vecRenamed := false
+		cleanupVecTmp := func() {
+			if !vecClosed {
+				_ = closeFn(vecTmpFile)
+			}
+			if !vecRenamed {
+				_ = os.Remove(vecTmp)
+			}
+		}
+		n, err := writeFn(vecTmpFile, vecBytes)
+		if err != nil {
+			cleanupVecTmp()
+			return RepositoryManifest{}, fmt.Errorf("write temp vector file %q: %w", vecTmp, err)
+		}
+		if n != len(vecBytes) {
+			cleanupVecTmp()
+			return RepositoryManifest{}, fmt.Errorf("short write temp vector file %q: wrote %d of %d bytes", vecTmp, n, len(vecBytes))
+		}
+		if err := syncFn(vecTmpFile); err != nil {
+			cleanupVecTmp()
+			return RepositoryManifest{}, fmt.Errorf("sync temp vector file %q: %w", vecTmp, err)
+		}
+		vecClosed = true
+		if err := closeFn(vecTmpFile); err != nil {
+			cleanupVecTmp()
+			return RepositoryManifest{}, fmt.Errorf("close temp vector file %q: %w", vecTmp, err)
+		}
+		if err := ctx.Err(); err != nil {
+			cleanupVecTmp()
+			return RepositoryManifest{}, err
+		}
+
+		vecFinal = filepath.Join(dir, vecName)
+		if err := renameFn(vecTmp, vecFinal); err != nil {
+			cleanupVecTmp()
+			return RepositoryManifest{}, fmt.Errorf("commit vector file %q: %w", vecFinal, err)
+		}
+		vecRenamed = true
+		vecCreated = true
+		if err := syncDirFn(dir); err != nil {
+			return RepositoryManifest{}, fmt.Errorf("sync index dir %q after vector write: %w", dir, err)
+		}
+
+		v2Manifest.VectorFile = vecName
+		v2Manifest.VectorSHA256 = vecSHA
+		v2Manifest.VectorDType = dtypeName
+		v2Manifest.VectorDim = dim
+		v2Manifest.VectorCount = len(state.Documents)
+	}
+
+	data, err := json.Marshal(&PersistedIndex{Manifest: v2Manifest, Documents: v2Docs})
+	if err != nil {
+		return RepositoryManifest{}, fmt.Errorf("encode index: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return RepositoryManifest{}, err
+	}
+
 	file, err := os.CreateTemp(dir, "index.json.*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp index in %q: %w", dir, err)
+		return RepositoryManifest{}, fmt.Errorf("create temp index in %q: %w", dir, err)
 	}
 	tmp := file.Name()
-	committed := false
 	fileClosed := false
 	defer func() {
 		if !fileClosed {
@@ -498,33 +695,36 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 
 	n, err := writeFn(file, data)
 	if err != nil {
-		return fmt.Errorf("write temp index %q: %w", tmp, err)
+		return RepositoryManifest{}, fmt.Errorf("write temp index %q: %w", tmp, err)
 	}
 	if n != len(data) {
-		return fmt.Errorf("short write temp index %q: wrote %d of %d bytes", tmp, n, len(data))
+		return RepositoryManifest{}, fmt.Errorf("short write temp index %q: wrote %d of %d bytes", tmp, n, len(data))
 	}
 	if err := syncFn(file); err != nil {
-		return fmt.Errorf("sync temp index %q: %w", tmp, err)
+		return RepositoryManifest{}, fmt.Errorf("sync temp index %q: %w", tmp, err)
 	}
 	fileClosed = true
 	if err := closeFn(file); err != nil {
-		return fmt.Errorf("close temp index %q: %w", tmp, err)
+		return RepositoryManifest{}, fmt.Errorf("close temp index %q: %w", tmp, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return RepositoryManifest{}, err
 	}
 
 	final := filepath.Join(dir, "index.json")
 	if err := renameFn(tmp, final); err != nil {
-		return fmt.Errorf("commit index %q: %w", final, err)
+		return RepositoryManifest{}, fmt.Errorf("commit index %q: %w", final, err)
 	}
 	committed = true
 
 	if err := syncDirFn(dir); err != nil {
-		return fmt.Errorf("sync index dir %q: %w", dir, err)
+		return RepositoryManifest{}, fmt.Errorf("sync index dir %q: %w", dir, err)
 	}
-	// Best-effort cleanup of stale orphaned temp files after the new index is
-	// durably committed; caller already holds LockRepository.
-	_, _ = cleanupStaleTempFilesUnlocked(dir, s.nowFn()(), DefaultStaleTempAge, s.removeFn())
-	return nil
+	// Best-effort cleanup of stale orphaned temp files and unreferenced vector
+	// generations after the new index.json is durably committed; caller already
+	// holds LockRepository so no Load() can be reading an older generation.
+	removeFn := s.removeFn()
+	_, _ = cleanupStaleTempFilesUnlocked(dir, s.nowFn()(), DefaultStaleTempAge, removeFn)
+	cleanupUnreferencedVectorFilesUnlocked(dir, v2Manifest.VectorFile, removeFn)
+	return v2Manifest, nil
 }
