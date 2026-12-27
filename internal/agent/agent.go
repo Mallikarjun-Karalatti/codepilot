@@ -207,7 +207,7 @@ func parseAgentResponse(resp string) (thought, toolName, toolArgs string, isFina
 	}
 
 	if idx := strings.Index(trimmed, "Action:"); idx != -1 {
-		toolName, toolArgs = parseAction(strings.TrimSpace(trimmed[idx+len("Action:"): ]))
+		toolName, toolArgs = parseAction(strings.TrimSpace(trimmed[idx+len("Action:"):]))
 		return "", toolName, toolArgs, false
 	}
 
