@@ -72,13 +72,19 @@ type cachedFileRead struct {
 }
 
 type snapshotCacheHasher struct {
+	rootDir   string
+	rootFS    *os.Root
 	hashBytes func([]byte) string
 	hooks     *indexTestHooks
 	entries   map[string]cachedFileRead
 }
 
 func (h *snapshotCacheHasher) HashFile(ctx context.Context, fullPath string) (string, error) {
-	data, size, modTime, err := readFileSnapshot(ctx, fullPath, h.hooks)
+	relPath, err := filepath.Rel(h.rootDir, fullPath)
+	if err != nil {
+		return "", fmt.Errorf("rel path for %q: %w", fullPath, err)
+	}
+	data, size, modTime, err := readFileSnapshotInRoot(ctx, h.rootFS, relPath, fullPath, h.hooks)
 	if err != nil {
 		return "", err
 	}
@@ -92,12 +98,15 @@ func (h *snapshotCacheHasher) HashFile(ctx context.Context, fullPath string) (st
 	return digest, nil
 }
 
-// readFileSnapshot opens fullPath once, reads all bytes, and compares file
-// metadata before and after reading.
+// readFileSnapshot opens fullPath once through os.OpenRoot, reads all bytes,
+// and compares file metadata before and after reading.
 //
 // Guarantees:
+//   - Confines opening and statting to the repository root (when called via
+//     readFileSnapshotInRoot) without EvalSymlinks-then-Open TOCTOU races.
+//   - Rejects non-regular files (directories, FIFOs, devices, sockets) both
+//     before open(2) via rootFS.Stat and on the opened fd via file.Stat.
 //   - Returns data, size, and modTime captured from a single open file descriptor.
-//   - Rejects directories and context cancellation.
 //   - Detects concurrent modifications that alter file size, modification time,
 //     or cause len(data) to diverge from the post-read stat size.
 //
@@ -106,13 +115,40 @@ func (h *snapshotCacheHasher) HashFile(ctx context.Context, fullPath string) (st
 //     byte length occurring within the same filesystem timestamp tick can produce
 //     matching before/after (Size, ModTime) metadata and go undetected.
 func readFileSnapshot(ctx context.Context, fullPath string, hooks *indexTestHooks) ([]byte, int64, time.Time, error) {
+	dir := filepath.Dir(fullPath)
+	base := filepath.Base(fullPath)
+	rootFS, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	defer rootFS.Close()
+	return readFileSnapshotInRoot(ctx, rootFS, base, fullPath, hooks)
+}
+
+func readFileSnapshotInRoot(ctx context.Context, rootFS *os.Root, relPath, fullPath string, hooks *indexTestHooks) ([]byte, int64, time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, time.Time{}, err
 	}
 	if hooks != nil && hooks.onFileRead != nil {
 		hooks.onFileRead(fullPath)
 	}
-	file, err := os.Open(fullPath)
+	if rootFS == nil {
+		return nil, 0, time.Time{}, fmt.Errorf("repository root handle must not be nil")
+	}
+	// Stat through os.OpenRoot before Open so escaping symlinks fail and
+	// FIFOs/devices/sockets/directories are rejected without blocking in open(2).
+	preInfo, err := rootFS.Stat(relPath)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	if preInfo.IsDir() {
+		return nil, 0, time.Time{}, fmt.Errorf("path %q is a directory", fullPath)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return nil, 0, time.Time{}, fmt.Errorf("path %q is not a regular file", fullPath)
+	}
+
+	file, err := rootFS.Open(relPath)
 	if err != nil {
 		return nil, 0, time.Time{}, err
 	}
@@ -124,6 +160,9 @@ func readFileSnapshot(ctx context.Context, fullPath string, hooks *indexTestHook
 	}
 	if before.IsDir() {
 		return nil, 0, time.Time{}, fmt.Errorf("path %q is a directory", fullPath)
+	}
+	if !before.Mode().IsRegular() {
+		return nil, 0, time.Time{}, fmt.Errorf("path %q is not a regular file", fullPath)
 	}
 	data, err := io.ReadAll(contextReader{ctx: ctx, r: file})
 	if err != nil {
@@ -239,6 +278,12 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		idx.hooks.afterScan()
 	}
 
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root %q: %w", cleanRoot, err)
+	}
+	defer rootFS.Close()
+
 	var prevManifest *RepositoryManifest
 	if prev != nil {
 		prevManifest = &prev.Manifest
@@ -247,6 +292,8 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	var preRead *snapshotCacheHasher
 	if canHashBytes {
 		preRead = &snapshotCacheHasher{
+			rootDir:   cleanRoot,
+			rootFS:    rootFS,
 			hashBytes: hashBytesFn,
 			hooks:     idx.hooks,
 			entries:   make(map[string]cachedFileRead),
@@ -377,7 +424,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						}
 					}
 					if !fromCache {
-						sourceBytes, fileSize, fileModTime, err = readFileSnapshot(parseCtx, fullPath, idx.hooks)
+						sourceBytes, fileSize, fileModTime, err = readFileSnapshotInRoot(parseCtx, rootFS, filepath.FromSlash(snap.Path), fullPath, idx.hooks)
 						if err != nil {
 							if errors.Is(err, os.ErrNotExist) {
 								parsedFiles[i] = parsedSourceFile{name: snap.Path, vanished: true}

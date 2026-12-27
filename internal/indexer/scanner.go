@@ -47,6 +47,11 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 	if !info.IsDir() {
 		return nil, fmt.Errorf("repository root %q is not a directory", rootDir)
 	}
+	rootFS, err := os.OpenRoot(cleanRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open repository root %q: %w", rootDir, err)
+	}
+	defer rootFS.Close()
 
 	excludedNames := make(map[string]struct{}, len(s.Options.ExcludedDirectories)+1)
 	excludedPaths := make(map[string]struct{})
@@ -117,20 +122,22 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 		}
 		normalizedPath := filepath.ToSlash(relPath)
 
-		var fileInfo fs.FileInfo
-		if d.Type()&fs.ModeSymlink != 0 {
-			fileInfo, err = os.Stat(path)
-		} else {
-			fileInfo, err = d.Info()
-		}
+		// Stat through os.OpenRoot so escaping symlinks are rejected and
+		// non-regular files (FIFOs, devices, sockets, directories) are skipped
+		// without calling open(2).
+		fileInfo, err := rootFS.Stat(filepath.FromSlash(normalizedPath))
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				// File (or symlink target) deleted during traversal; skip gracefully
+				// File (or symlink target) deleted during traversal; skip gracefully.
+				return nil
+			}
+			if d.Type()&fs.ModeSymlink != 0 && isPathEscapeError(err) {
+				// Symlink resolves outside the repository root; exclude it.
 				return nil
 			}
 			return fmt.Errorf("file info for %q: %w", path, err)
 		}
-		if fileInfo.IsDir() {
+		if !fileInfo.Mode().IsRegular() {
 			return nil
 		}
 
@@ -152,4 +159,8 @@ func (s *RepositoryScanner) Scan(ctx context.Context, rootDir string) ([]FileSna
 	})
 
 	return snapshots, nil
+}
+
+func isPathEscapeError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
 }

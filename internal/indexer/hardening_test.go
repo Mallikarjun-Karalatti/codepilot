@@ -516,16 +516,26 @@ func TestRepositoryScanner_NestedExcludedDirectoriesAndEmptyEntries(t *testing.T
 
 func TestRepositoryScanner_SymlinkUsesTargetMetadata(t *testing.T) {
 	ctx := context.Background()
-	targetDir := t.TempDir()
+	outsideDir := t.TempDir()
 	rootDir := t.TempDir()
 
-	content := "package main\n\nfunc SymlinkedFunctionWithLongBody() int { return 42 }\n"
-	targetFile := filepath.Join(targetDir, "real.go")
-	if err := os.WriteFile(targetFile, []byte(content), 0o600); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
+	// In-repository symlink must succeed and report target metadata.
+	inRepoContent := "package main\n\nfunc SymlinkedFunctionWithLongBody() int { return 42 }\n"
+	inRepoTarget := filepath.Join(rootDir, "real.go")
+	if err := os.WriteFile(inRepoTarget, []byte(inRepoContent), 0o600); err != nil {
+		t.Fatalf("WriteFile(inRepoTarget) error = %v", err)
 	}
-	linkPath := filepath.Join(rootDir, "link.go")
-	if err := os.Symlink(targetFile, linkPath); err != nil {
+	inRepoLink := filepath.Join(rootDir, "link.go")
+	if err := os.Symlink("real.go", inRepoLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	// Escaping symlink pointing outside rootDir must be rejected/excluded.
+	outsideFile := filepath.Join(outsideDir, "secret.go")
+	if err := os.WriteFile(outsideFile, []byte("package main\n\nfunc Secret() {}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(outsideFile) error = %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(rootDir, "escape.go")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 
@@ -534,8 +544,23 @@ func TestRepositoryScanner_SymlinkUsesTargetMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Scan() error = %v", err)
 	}
-	if len(snaps) != 1 || snaps[0].Size != int64(len(content)) {
-		t.Fatalf("expected target size %d, got %+v", len(content), snaps)
+	if len(snaps) != 2 {
+		t.Fatalf("expected only real.go and in-repo link.go (escaping symlink excluded), got %+v", snaps)
+	}
+	var foundLink bool
+	for _, s := range snaps {
+		if s.Path == "escape.go" {
+			t.Fatalf("escaping symlink entered scan results: %+v", snaps)
+		}
+		if s.Path == "link.go" {
+			foundLink = true
+			if s.Size != int64(len(inRepoContent)) {
+				t.Fatalf("in-repo symlink size = %d, want target size %d", s.Size, len(inRepoContent))
+			}
+		}
+	}
+	if !foundLink {
+		t.Fatalf("expected in-repo symlink link.go in results, got %+v", snaps)
 	}
 }
 
