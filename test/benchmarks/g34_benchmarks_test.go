@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -310,18 +309,8 @@ func BenchmarkG34_Retrieval(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			q := queries[i%len(queries)]
-			lexical := make([]indexer.CodeSearchResult, 0, len(repo.Chunks))
-			for _, chunk := range repo.Chunks {
-				score, _, err := lexScorer.Score(q, chunk)
-				if err != nil {
-					b.Fatalf("LexicalScorer.Score() error = %v", err)
-				}
-				lexical = append(lexical, indexer.CodeSearchResult{Chunk: chunk, Score: score})
-			}
-			sort.SliceStable(lexical, func(a, b int) bool { return lexical[a].Score > lexical[b].Score })
-			if len(lexical) > 5 {
-				lexical = lexical[:5]
+			if _, err := lexScorer.Rank(queries[i%len(queries)], repo.Chunks, 5); err != nil {
+				b.Fatalf("LexicalScorer.Rank() error = %v", err)
 			}
 		}
 	})

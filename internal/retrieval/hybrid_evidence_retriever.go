@@ -2,7 +2,6 @@ package retrieval
 
 import (
 	"fmt"
-	"sort"
 )
 
 // HybridEvidenceRetriever owns the measured retrieval sequence: semantic and
@@ -52,17 +51,9 @@ func (retriever *HybridEvidenceRetriever) Retrieve(question string) ([]EvidenceC
 			chunks = append(chunks, document.Chunk)
 		}
 	}
-	lexical := make([]CodeSearchResult, 0, len(chunks))
-	for _, chunk := range chunks {
-		score, _, err := retriever.LexicalScorer.Score(question, chunk)
-		if err != nil {
-			return nil, fmt.Errorf("score chunk %d lexically: %w", chunk.ID, err)
-		}
-		lexical = append(lexical, CodeSearchResult{Chunk: chunk, Score: score})
-	}
-	sort.SliceStable(lexical, func(i, j int) bool { return lexical[i].Score > lexical[j].Score })
-	if len(lexical) > retriever.CandidateLimit {
-		lexical = lexical[:retriever.CandidateLimit]
+	lexical, err := retriever.LexicalScorer.Rank(question, chunks, retriever.CandidateLimit)
+	if err != nil {
+		return nil, fmt.Errorf("lexical retrieval: %w", err)
 	}
 	hybrid, err := ReciprocalRankFusion(semantic, lexical, rrfK)
 	if err != nil {
