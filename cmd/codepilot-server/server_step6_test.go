@@ -107,19 +107,44 @@ func TestServerStartupLoadOrIndex(t *testing.T) {
 	t.Run("successful load does not re-index", func(t *testing.T) {
 		rootDir := t.TempDir()
 		repoID, _ := indexer.CanonicalRepositoryID(rootDir)
+		cfg := indexer.DefaultIndexConfig()
+		cfg.EmbeddingDimension = 3
+		fp, err := cfg.Fingerprint()
+		if err != nil {
+			t.Fatalf("Fingerprint() error = %v", err)
+		}
 		store := &stubIndexStore{
 			loadState: &indexer.PersistedIndex{
-				Manifest:  indexer.RepositoryManifest{SchemaVersion: 1, RepositoryID: repoID},
-				Documents: []indexer.CodeDocument{{Chunk: indexer.CodeChunk{ID: 1, Name: "Existing"}}},
+				Manifest:  indexer.RepositoryManifest{SchemaVersion: 1, RepositoryID: repoID, IndexConfigFingerprint: fp},
+				Documents: []indexer.CodeDocument{{Chunk: indexer.CodeChunk{ID: 1, Name: "Existing"}, Embedding: []float64{1, 0, 0}}},
 			},
 		}
-		idx := &indexer.IncrementalIndexer{Config: indexer.DefaultIndexConfig(), Embedder: testEmbedder{}, Store: store}
+		idx := &indexer.IncrementalIndexer{Config: cfg, Embedder: testEmbedder{}, Store: store}
 		state, err := loadOrIndexRepository(ctx, idx, rootDir)
 		if err != nil {
 			t.Fatalf("loadOrIndexRepository() error = %v", err)
 		}
 		if len(state.Documents) != 1 || state.Documents[0].Chunk.Name != "Existing" || store.commits != 0 {
 			t.Fatalf("unexpected state/commits: docs=%+v commits=%d", state.Documents, store.commits)
+		}
+	})
+
+	t.Run("config mismatch fails closed without indexing", func(t *testing.T) {
+		rootDir := t.TempDir()
+		repoID, _ := indexer.CanonicalRepositoryID(rootDir)
+		cfg := indexer.DefaultIndexConfig()
+		store := &stubIndexStore{
+			loadState: &indexer.PersistedIndex{
+				Manifest:  indexer.RepositoryManifest{SchemaVersion: 1, RepositoryID: repoID, IndexConfigFingerprint: "different-fp"},
+				Documents: []indexer.CodeDocument{{Chunk: indexer.CodeChunk{ID: 1, Name: "Existing"}}},
+			},
+		}
+		idx := &indexer.IncrementalIndexer{Config: cfg, Embedder: testEmbedder{}, Store: store}
+		if _, err := loadOrIndexRepository(ctx, idx, rootDir); !errors.Is(err, indexer.ErrIndexConfigMismatch) {
+			t.Fatalf("expected ErrIndexConfigMismatch, got %v", err)
+		}
+		if store.commits != 0 {
+			t.Fatalf("config mismatch must not trigger indexing (commits=%d)", store.commits)
 		}
 	})
 

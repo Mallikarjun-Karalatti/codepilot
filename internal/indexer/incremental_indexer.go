@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -773,6 +774,38 @@ func (idx *IncrementalIndexer) Load(ctx context.Context, root string) (*IndexSta
 	}
 	if err := ValidatePersistedIndex(repoID, state); err != nil {
 		return nil, fmt.Errorf("load persisted index: %w", err)
+	}
+	fingerprint, err := idx.Config.Fingerprint()
+	if err != nil {
+		return nil, fmt.Errorf("load persisted index: %w", err)
+	}
+	if state.Manifest.IndexConfigFingerprint != fingerprint {
+		return nil, fmt.Errorf(
+			"%w: persisted fingerprint %q does not match current config fingerprint %q (re-index required)",
+			ErrIndexConfigMismatch,
+			state.Manifest.IndexConfigFingerprint,
+			fingerprint,
+		)
+	}
+	for _, doc := range state.Documents {
+		if idx.Config.EmbeddingDimension > 0 && len(doc.Embedding) != idx.Config.EmbeddingDimension {
+			return nil, fmt.Errorf(
+				"%w: chunk %d embedding dimension %d does not match configured %d",
+				ErrCorruptedIndex,
+				doc.Chunk.ID,
+				len(doc.Embedding),
+				idx.Config.EmbeddingDimension,
+			)
+		}
+		for _, v := range doc.Embedding {
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				return nil, fmt.Errorf(
+					"%w: chunk %d embedding contains non-finite value",
+					ErrCorruptedIndex,
+					doc.Chunk.ID,
+				)
+			}
+		}
 	}
 	stats := IndexStats{FilesUnchanged: len(state.Manifest.Files), ChunksKept: len(state.Documents)}
 	metrics := telemetry.IndexMetrics{

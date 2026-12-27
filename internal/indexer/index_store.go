@@ -8,9 +8,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 )
+
+// DefaultStaleTempAge is the minimum age before an orphaned index.json.*.tmp
+// file is eligible for stale temp-file cleanup.
+const DefaultStaleTempAge = time.Hour
 
 // ErrCorruptedIndex indicates that persisted index data could not be decoded
 // or failed structural integrity checks.
@@ -18,6 +24,10 @@ var ErrCorruptedIndex = errors.New("corrupted persisted index")
 
 // ErrIndexNotFound indicates that no persisted index exists yet for a repository.
 var ErrIndexNotFound = errors.New("no persisted index")
+
+// ErrIndexConfigMismatch indicates that a persisted index was built with a
+// different indexing configuration fingerprint than the current configuration.
+var ErrIndexConfigMismatch = errors.New("index configuration mismatch")
 
 // PersistedIndex is the on-disk index: manifest metadata plus embeddings.
 // Relationship and lexical state are rebuilt on load so IDs stay consistent
@@ -46,6 +56,8 @@ type storeOps struct {
 	close   func(f *os.File) error
 	rename  func(oldPath, newPath string) error
 	syncDir func(dir string) error
+	remove  func(path string) error
+	now     func() time.Time
 }
 
 type keyedRepoMutex struct {
@@ -137,6 +149,138 @@ func (s *FilesystemIndexStore) lockKey(repositoryID string) string {
 		dir = abs
 	}
 	return filepath.Clean(dir)
+}
+
+func isTempIndexFileName(name string) bool {
+	if strings.ContainsAny(name, `/\`+"\x00") {
+		return false
+	}
+	return strings.HasPrefix(name, "index.json.") &&
+		strings.HasSuffix(name, ".tmp") &&
+		len(name) > len("index.json..tmp")
+}
+
+func resolveStaleTempAge(minAge time.Duration) (time.Duration, error) {
+	if minAge < 0 {
+		return 0, fmt.Errorf("stale temp minAge must not be negative: %v", minAge)
+	}
+	if minAge == 0 {
+		return DefaultStaleTempAge, nil
+	}
+	return minAge, nil
+}
+
+func (s *FilesystemIndexStore) nowFn() func() time.Time {
+	if s.ops != nil && s.ops.now != nil {
+		return s.ops.now
+	}
+	return time.Now
+}
+
+func (s *FilesystemIndexStore) removeFn() func(string) error {
+	if s.ops != nil && s.ops.remove != nil {
+		return s.ops.remove
+	}
+	return os.Remove
+}
+
+func findStaleTempFiles(dir string, now time.Time, minAge time.Duration) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read index dir %q: %w", dir, err)
+	}
+
+	var stale []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isTempIndexFileName(name) {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("lstat temp index %q: %w", fullPath, err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) >= minAge {
+			stale = append(stale, name)
+		}
+	}
+	sort.Strings(stale)
+	return stale, nil
+}
+
+func cleanupStaleTempFilesUnlocked(dir string, now time.Time, minAge time.Duration, removeFn func(string) error) ([]string, error) {
+	stale, err := findStaleTempFiles(dir, now, minAge)
+	if err != nil {
+		return nil, err
+	}
+	var removed []string
+	var removeErrs error
+	for _, name := range stale {
+		fullPath := filepath.Join(dir, name)
+		if rmErr := removeFn(fullPath); rmErr != nil {
+			if errors.Is(rmErr, os.ErrNotExist) {
+				continue
+			}
+			removeErrs = errors.Join(removeErrs, fmt.Errorf("remove stale temp index %q: %w", fullPath, rmErr))
+			continue
+		}
+		removed = append(removed, name)
+	}
+	return removed, removeErrs
+}
+
+// DetectStaleTempFiles performs a read-only scan for orphaned index.json.*.tmp
+// regular files older than minAge (defaults to DefaultStaleTempAge when 0).
+func (s *FilesystemIndexStore) DetectStaleTempFiles(ctx context.Context, repositoryID string, minAge time.Duration) ([]string, error) {
+	if s == nil {
+		return nil, fmt.Errorf("index store must not be nil")
+	}
+	if err := validateRepositoryID(repositoryID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	effectiveAge, err := resolveStaleTempAge(minAge)
+	if err != nil {
+		return nil, err
+	}
+	return findStaleTempFiles(s.repoDir(repositoryID), s.nowFn()(), effectiveAge)
+}
+
+// CleanupStaleTempFiles acquires the repository lock and removes orphaned
+// index.json.*.tmp regular files older than minAge (defaults to DefaultStaleTempAge when 0).
+// Symlinks, directories, index.json, index.lock, and unrelated files are never touched.
+func (s *FilesystemIndexStore) CleanupStaleTempFiles(ctx context.Context, repositoryID string, minAge time.Duration) ([]string, error) {
+	if s == nil {
+		return nil, fmt.Errorf("index store must not be nil")
+	}
+	if err := validateRepositoryID(repositoryID); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	effectiveAge, err := resolveStaleTempAge(minAge)
+	if err != nil {
+		return nil, err
+	}
+	unlock, err := s.LockRepository(ctx, repositoryID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	return cleanupStaleTempFilesUnlocked(s.repoDir(repositoryID), s.nowFn()(), effectiveAge, s.removeFn())
 }
 
 // LockRepository acquires an exclusive in-process and cross-process lock for
@@ -379,5 +523,8 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 	if err := syncDirFn(dir); err != nil {
 		return fmt.Errorf("sync index dir %q: %w", dir, err)
 	}
+	// Best-effort cleanup of stale orphaned temp files after the new index is
+	// durably committed; caller already holds LockRepository.
+	_, _ = cleanupStaleTempFilesUnlocked(dir, s.nowFn()(), DefaultStaleTempAge, s.removeFn())
 	return nil
 }
