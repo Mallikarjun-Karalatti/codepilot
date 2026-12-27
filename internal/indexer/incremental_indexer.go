@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -53,10 +54,73 @@ type IncrementalIndexer struct {
 	Logger   telemetry.StructuredLogger
 }
 
+type cachedFileRead struct {
+	data    []byte
+	size    int64
+	modTime time.Time
+	sha256  string
+}
+
+type snapshotCacheHasher struct {
+	entries map[string]cachedFileRead
+}
+
+func (h *snapshotCacheHasher) HashFile(ctx context.Context, fullPath string) (string, error) {
+	data, size, modTime, err := readFileSnapshot(ctx, fullPath)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	h.entries[fullPath] = cachedFileRead{
+		data:    data,
+		size:    size,
+		modTime: modTime,
+		sha256:  digest,
+	}
+	return digest, nil
+}
+
+func readFileSnapshot(ctx context.Context, fullPath string) ([]byte, int64, time.Time, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	file, err := os.Open(fullPath)
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	defer file.Close()
+
+	before, err := file.Stat()
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	if before.IsDir() {
+		return nil, 0, time.Time{}, fmt.Errorf("path %q is a directory", fullPath)
+	}
+	data, err := io.ReadAll(contextReader{ctx: ctx, r: file})
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, 0, time.Time{}, err
+		}
+		return nil, 0, time.Time{}, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || int64(len(data)) != after.Size() {
+		return nil, 0, time.Time{}, fmt.Errorf("file changed while reading %q", fullPath)
+	}
+	return data, after.Size(), after.ModTime(), nil
+}
+
 type parsedSourceFile struct {
 	name        string
 	dir         string
 	source      string
+	size        int64
+	modTime     time.Time
 	sha256      string
 	fset        *token.FileSet
 	file        *ast.File
@@ -136,7 +200,13 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	if prev != nil {
 		prevManifest = &prev.Manifest
 	}
-	changeSet, err := (&ChangeDetector{Hasher: hasher, RootDir: cleanRoot}).Detect(
+	var detectHasher FileHasher = hasher
+	var preRead *snapshotCacheHasher
+	if !useCustomHasher {
+		preRead = &snapshotCacheHasher{entries: make(map[string]cachedFileRead)}
+		detectHasher = preRead
+	}
+	changeSet, err := (&ChangeDetector{Hasher: detectHasher, RootDir: cleanRoot}).Detect(
 		ctx,
 		prevManifest,
 		repoID,
@@ -199,6 +269,19 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	})
 
 	// 1. Concurrent AST Parsing with bounded worker pool and atomic index dispatch
+	// Release raw bytes for any unchanged file that Detect read before spawning workers.
+	unchangedMeta := make(map[string]cachedFileRead)
+	if preRead != nil {
+		for _, path := range changeSet.Unchanged {
+			fullPath := filepath.Join(cleanRoot, filepath.FromSlash(path))
+			if entry, ok := preRead.entries[fullPath]; ok {
+				entry.data = nil
+				unchangedMeta[path] = entry
+				delete(preRead.entries, fullPath)
+			}
+		}
+	}
+
 	parseStart := time.Now()
 	parsedFiles := make([]parsedSourceFile, len(toProcess))
 	if len(toProcess) > 0 {
@@ -226,19 +309,40 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 					}
 					snap := toProcess[i]
 					fullPath := filepath.Join(cleanRoot, filepath.FromSlash(snap.Path))
-					sourceBytes, err := os.ReadFile(fullPath)
-					if err != nil {
-						if errors.Is(err, os.ErrNotExist) {
-							parsedFiles[i] = parsedSourceFile{name: snap.Path, vanished: true}
-							continue
+					var (
+						sourceBytes []byte
+						fileSize    int64
+						fileModTime time.Time
+						digest      string
+						err         error
+					)
+					if preRead != nil {
+						if cached, ok := preRead.entries[fullPath]; ok {
+							sourceBytes = cached.data
+							fileSize = cached.size
+							fileModTime = cached.modTime
+							digest = cached.sha256
 						}
-						parseOnce.Do(func() {
-							parseErr = fmt.Errorf("read %q: %w", snap.Path, err)
-							cancelParse()
-						})
-						return
 					}
-					sum := sha256.Sum256(sourceBytes)
+					if sourceBytes == nil {
+						sourceBytes, fileSize, fileModTime, err = readFileSnapshot(parseCtx, fullPath)
+						if err != nil {
+							if errors.Is(err, os.ErrNotExist) {
+								parsedFiles[i] = parsedSourceFile{name: snap.Path, vanished: true}
+								continue
+							}
+							if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+								return
+							}
+							parseOnce.Do(func() {
+								parseErr = fmt.Errorf("read %q: %w", snap.Path, err)
+								cancelParse()
+							})
+							return
+						}
+						sum := sha256.Sum256(sourceBytes)
+						digest = hex.EncodeToString(sum[:])
+					}
 					source := string(sourceBytes)
 					fset := token.NewFileSet()
 					file, err := parser.ParseFile(fset, snap.Path, source, 0)
@@ -270,7 +374,9 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						name:        snap.Path,
 						dir:         dir,
 						source:      source,
-						sha256:      hex.EncodeToString(sum[:]),
+						size:        fileSize,
+						modTime:     fileModTime,
+						sha256:      digest,
 						fset:        fset,
 						file:        file,
 						structNames: structs,
@@ -279,6 +385,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			}()
 		}
 		parseWg.Wait()
+		preRead = nil
 		if parseErr != nil {
 			return nil, parseErr
 		}
@@ -286,10 +393,11 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			return nil, err
 		}
 	}
+	preRead = nil
 	metrics.ParseDuration = time.Since(parseStart)
 
 	// Combine extracted struct names deterministically and track parsed files (including 0-chunk files)
-	parsedDigestByPath := make(map[string]string, len(parsedFiles))
+	parsedMetaByPath := make(map[string]ManifestFile, len(parsedFiles))
 	for _, p := range parsedFiles {
 		if p.name == "" {
 			continue
@@ -304,7 +412,11 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			continue
 		}
 		trackedFiles[p.name] = struct{}{}
-		parsedDigestByPath[p.name] = p.sha256
+		parsedMetaByPath[p.name] = ManifestFile{
+			Size:    p.size,
+			ModTime: p.modTime,
+			SHA256:  p.sha256,
+		}
 		if structNamesByDir[p.dir] == nil {
 			structNamesByDir[p.dir] = make(map[string]struct{})
 		}
@@ -451,11 +563,21 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			ModTime: snap.ModTime,
 		}
 		if unchanged[path] && prev != nil {
-			if prevMeta, exists := prev.Manifest.Files[path]; exists {
+			if readMeta, ok := unchangedMeta[path]; ok {
+				meta.Size = readMeta.size
+				meta.ModTime = readMeta.modTime
+				meta.SHA256 = readMeta.sha256
+			} else if prevMeta, exists := prev.Manifest.Files[path]; exists {
 				meta.SHA256 = prevMeta.SHA256
 			}
 		} else if !useCustomHasher {
-			meta.SHA256 = parsedDigestByPath[path]
+			parsedMeta := parsedMetaByPath[path]
+			meta.Size = parsedMeta.Size
+			meta.ModTime = parsedMeta.ModTime
+			meta.SHA256 = parsedMeta.SHA256
+		} else if parsedMeta, ok := parsedMetaByPath[path]; ok {
+			meta.Size = parsedMeta.Size
+			meta.ModTime = parsedMeta.ModTime
 		}
 		if meta.SHA256 == "" {
 			digest, err := hasher.HashFile(ctx, filepath.Join(cleanRoot, filepath.FromSlash(path)))
