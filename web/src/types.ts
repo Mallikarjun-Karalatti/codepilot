@@ -21,8 +21,8 @@ export interface WorkspaceFile {
 export interface HybridSearchResult {
   chunk: CodeChunk;
   combinedScore: number;
-  semanticScore: number;
-  lexicalScore: number;
+  semanticScore: number | null;
+  lexicalScore: number | null;
   semanticRank?: number;
   lexicalRank?: number;
 }

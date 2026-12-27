@@ -586,8 +586,8 @@ func newUIHandler(root string, repo *retrieval.IndexedRepository, tools *agent.C
 		type searchResultItem struct {
 			Chunk         searchChunk `json:"chunk"`
 			CombinedScore float64     `json:"combinedScore"`
-			SemanticScore float64     `json:"semanticScore"`
-			LexicalScore  float64     `json:"lexicalScore"`
+			SemanticScore *float64    `json:"semanticScore"`
+			LexicalScore  *float64    `json:"lexicalScore"`
 		}
 		items := make([]searchResultItem, len(res))
 		for i, c := range res {
@@ -602,8 +602,8 @@ func newUIHandler(root string, repo *retrieval.IndexedRepository, tools *agent.C
 					Text:       c.Text,
 				},
 				CombinedScore: c.Score,
-				SemanticScore: c.Score,
-				LexicalScore:  c.Score * 500,
+				SemanticScore: nil,
+				LexicalScore:  nil,
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
