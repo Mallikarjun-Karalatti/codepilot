@@ -95,3 +95,26 @@ Keep these three layers separate:
    - Under a zero-latency mock embedder, decoding and re-encoding that JSON dominates wall time, making `incremental_unchanged` (`~1.3 s`) and `incremental_1_file_modified` (`~1.9 s`) slower than `cold` (`~0.75 s`).
    - Under real Ollama inference, skipping re-embedding saves substantially more wall time than JSON I/O costs.
    - Evaluating binary or `float32` vector storage is deferred to a separate design decision with compatibility/migration tests.
+
+---
+
+## Real Ollama End-to-End Validation (Single Live Run)
+
+Separate from the G3.4 mock benchmarks above, a single live end-to-end validation was executed against `test/fixtures/sample-project` (`3` files: `auth.go`, `database.go`, `user.go`; `15` chunks) using local Ollama (`http://localhost:11434`):
+
+- **Models:** `qwen3-embedding:latest` (`4.7 GB`, Q4_K_M, `4096` dim) and `qwen3:8b` (`5.2 GB`).
+- **Note:** A single live run validates end-to-end behavior and inference order of magnitude; it is **not** a statistically reliable performance benchmark.
+
+| Operation | Result | Observed Time |
+| :--- | :--- | ---: |
+| Cold index (`qwen3-embedding`) | `3` files, `15` chunks (`parse=1ms`, `embed=39.188s`, `persist=31ms`) | `39.222s` |
+| Warm unchanged re-index | `3` unchanged, `0` re-embedded, `15` kept | `39ms` |
+| `codepilot tool find_callers` | `ValidateToken` → `AuthenticateUser` (`auth.go:10-13`) | — |
+| `codepilot eval` (30 queries) | `R@1=0.493`, `R@3=0.927`, `R@5=0.973`, `MRR=0.913`, `NegativeAvgScore=0.032` | — |
+| `codepilot ask` (`qwen3:8b`) | Grounded answer citing `database.go:7-9` and `auth.go:10-13` | `~28s` |
+| `codepilot agent` (`qwen3:8b`) | 3-step ReAct loop (`search_code` → `find_callers` → `Final Answer`), `Completed: true` | `1m16.296s` |
+| `GET /api/retrieve?q=validate%20token&k=3` | #1 `ValidateToken`, #2 `AuthenticateUser`, #3 `AuthService` | `4,025.11 ms` |
+| `POST /api/tool` (`find_callers`) | Returned `AuthenticateUser` (`auth.go:10-13`) | `0.086 ms` |
+
+- **Evaluation finding:** `codepilot eval` **failed** the regression gate by `0.007` (`Recall@1 = 0.493 < threshold 0.500`). Exact-identifier queries scored `R@1=1.000`, `MRR=1.000`. Retrieval was intentionally not tuned against this 3-file fixture to force a pass.
+- **Takeaway:** Real `qwen3:8b` agent execution took `1m16.296s` compared to `~24.5 µs` mock orchestration overhead in G3.4, and real cold embedding took `39.188s` compared to `39ms` warm re-index — confirming that real model inference dominates end-to-end latency.

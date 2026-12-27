@@ -211,6 +211,8 @@ Measured on **Apple M3 (8 cores, 16 GiB RAM, `darwin/arm64`, Go `1.26.4`)** usin
 
 The React 19 / TypeScript console in `web/` serves three views (**Workspace**, **Retrieval Inspector**, **Agent Trace Inspector**) and polls `/api/workspace` and `/api/stats`:
 - Live `/api/stats` reports real concurrency-safe counters and nearest-rank retrieval latency percentiles (`p50` ≥ 1 sample, `p95` ≥ 20 samples, `p99` ≥ 100 samples; `null` otherwise).
+- `/api/retrieve` returns `combinedScore` (real fused RRF score) and `null` for `semanticScore`/`lexicalScore` (no fabricated per-modality scores or ranks).
+- The **Traces** tab currently displays static demo data (`web/src/mockData.ts` `mockTraces`) — there is no live trace API endpoint yet.
 - When the server is unreachable, the UI falls back to standalone demo data in `web/src/mockData.ts`.
 - Pre-built static assets are committed in `web/dist/` and served automatically by both binaries.
 
@@ -245,4 +247,4 @@ go build -o bin/codepilot-server ./cmd/codepilot-server
 - Go chunking extracts `struct`, `function`, and `method` declarations only (no interfaces, aliases, consts/vars, or comments).
 - MCP was validated via a **real compiled `codepilot-server -mcp` subprocess and protocol-level stdio client** (not externally validated with MCP Inspector).
 
-See [docs/security-and-limitations.md](docs/security-and-limitations.md) for the complete list, including pre-existing `web/package-lock.json` dependency advisories.
+See [docs/security-and-limitations.md](docs/security-and-limitations.md) for the complete list (note: the earlier `vite`/`semver` advisories in `web/package-lock.json` were patched in `d019b92`; `npm audit` reports `0` vulnerabilities).

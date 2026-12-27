@@ -47,6 +47,7 @@ curl http://127.0.0.1:8080/api/workspace
 curl http://127.0.0.1:8080/api/stats
 
 # Hybrid retrieval (top 5)
+# Returns combinedScore (fused RRF score), semanticScore: null, lexicalScore: null
 curl "http://127.0.0.1:8080/api/retrieve?q=HandleRequest&k=5"
 
 # Execute a deterministic tool
