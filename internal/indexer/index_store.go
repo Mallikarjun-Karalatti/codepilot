@@ -33,6 +33,16 @@ type IndexStore interface {
 // FilesystemIndexStore keeps one index.json per repository under BaseDir.
 type FilesystemIndexStore struct {
 	BaseDir string
+
+	ops *storeOps
+}
+
+type storeOps struct {
+	write   func(f *os.File, data []byte) (int, error)
+	sync    func(f *os.File) error
+	close   func(f *os.File) error
+	rename  func(oldPath, newPath string) error
+	syncDir func(dir string) error
 }
 
 type keyedRepoMutex struct {
@@ -277,7 +287,7 @@ func (s *FilesystemIndexStore) Commit(ctx context.Context, repositoryID string, 
 	return s.commitUnlocked(ctx, repositoryID, state)
 }
 
-func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID string, state *PersistedIndex) error {
+func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID string, state *PersistedIndex) (retErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -298,6 +308,29 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 		return err
 	}
 
+	writeFn := (*os.File).Write
+	syncFn := (*os.File).Sync
+	closeFn := (*os.File).Close
+	renameFn := os.Rename
+	syncDirFn := syncDir
+	if s.ops != nil {
+		if s.ops.write != nil {
+			writeFn = s.ops.write
+		}
+		if s.ops.sync != nil {
+			syncFn = s.ops.sync
+		}
+		if s.ops.close != nil {
+			closeFn = s.ops.close
+		}
+		if s.ops.rename != nil {
+			renameFn = s.ops.rename
+		}
+		if s.ops.syncDir != nil {
+			syncDirFn = s.ops.syncDir
+		}
+	}
+
 	file, err := os.CreateTemp(dir, "index.json.*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp index in %q: %w", dir, err)
@@ -307,21 +340,27 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 	fileClosed := false
 	defer func() {
 		if !fileClosed {
-			_ = file.Close()
+			_ = closeFn(file)
 		}
 		if !committed {
-			_ = os.Remove(tmp)
+			if rmErr := os.Remove(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove temp index %q: %w", tmp, rmErr))
+			}
 		}
 	}()
 
-	if _, err := file.Write(data); err != nil {
+	n, err := writeFn(file, data)
+	if err != nil {
 		return fmt.Errorf("write temp index %q: %w", tmp, err)
 	}
-	if err := file.Sync(); err != nil {
+	if n != len(data) {
+		return fmt.Errorf("short write temp index %q: wrote %d of %d bytes", tmp, n, len(data))
+	}
+	if err := syncFn(file); err != nil {
 		return fmt.Errorf("sync temp index %q: %w", tmp, err)
 	}
 	fileClosed = true
-	if err := file.Close(); err != nil {
+	if err := closeFn(file); err != nil {
 		return fmt.Errorf("close temp index %q: %w", tmp, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -329,12 +368,12 @@ func (s *FilesystemIndexStore) commitUnlocked(ctx context.Context, repositoryID 
 	}
 
 	final := filepath.Join(dir, "index.json")
-	if err := os.Rename(tmp, final); err != nil {
+	if err := renameFn(tmp, final); err != nil {
 		return fmt.Errorf("commit index %q: %w", final, err)
 	}
 	committed = true
 
-	if err := syncDir(dir); err != nil {
+	if err := syncDirFn(dir); err != nil {
 		return fmt.Errorf("sync index dir %q: %w", dir, err)
 	}
 	return nil

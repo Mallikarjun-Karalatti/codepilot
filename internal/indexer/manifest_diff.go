@@ -53,8 +53,28 @@ type FileHasher interface {
 	HashFile(ctx context.Context, fullPath string) (string, error)
 }
 
-// SHA256FileHasher computes hex-encoded SHA-256 digests from disk.
+// BytesHasher is an optional interface implemented by FileHasher values that
+// can hash already-read file contents without re-reading from disk.
+// Implementing BytesHasher allows IncrementalIndexer to read each file once and
+// guarantee that the stored digest, metadata, and parsed chunks all derive from
+// the exact same captured bytes.
+//
+// Contract:
+//   - HashBytes must return a lowercase, 64-character hexadecimal SHA-256 digest.
+//   - Implementations must be safe for concurrent calls from multiple goroutines.
+type BytesHasher interface {
+	FileHasher
+	HashBytes(data []byte) string
+}
+
+// SHA256FileHasher computes hex-encoded SHA-256 digests.
 type SHA256FileHasher struct{}
+
+// HashBytes computes the hex-encoded SHA-256 digest of already-read bytes.
+func (h *SHA256FileHasher) HashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 type contextReader struct {
 	ctx context.Context

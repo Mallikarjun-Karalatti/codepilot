@@ -52,7 +52,7 @@ func syncDir(dir string) error {
 	defer d.Close()
 	if err := d.Sync(); err != nil {
 		// Some virtual filesystems do not support fsync on directories.
-		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EBADF) {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, errors.ErrUnsupported) {
 			return nil
 		}
 		return fmt.Errorf("sync dir %q: %w", dir, err)

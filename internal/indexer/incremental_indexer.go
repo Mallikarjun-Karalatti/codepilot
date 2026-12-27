@@ -52,38 +52,64 @@ type IncrementalIndexer struct {
 	Hasher   FileHasher
 	Store    IndexStore
 	Logger   telemetry.StructuredLogger
+
+	hooks *indexTestHooks
+}
+
+type indexTestHooks struct {
+	afterScan    func()
+	afterDetect  func()
+	onFileRead   func(fullPath string)
+	beforeRestat func(fullPath string)
 }
 
 type cachedFileRead struct {
 	data    []byte
 	size    int64
 	modTime time.Time
-	sha256  string
+	digest  string
 }
 
 type snapshotCacheHasher struct {
-	entries map[string]cachedFileRead
+	hashBytes func([]byte) string
+	hooks     *indexTestHooks
+	entries   map[string]cachedFileRead
 }
 
 func (h *snapshotCacheHasher) HashFile(ctx context.Context, fullPath string) (string, error) {
-	data, size, modTime, err := readFileSnapshot(ctx, fullPath)
+	data, size, modTime, err := readFileSnapshot(ctx, fullPath, h.hooks)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
+	digest := h.hashBytes(data)
 	h.entries[fullPath] = cachedFileRead{
 		data:    data,
 		size:    size,
 		modTime: modTime,
-		sha256:  digest,
+		digest:  digest,
 	}
 	return digest, nil
 }
 
-func readFileSnapshot(ctx context.Context, fullPath string) ([]byte, int64, time.Time, error) {
+// readFileSnapshot opens fullPath once, reads all bytes, and compares file
+// metadata before and after reading.
+//
+// Guarantees:
+//   - Returns data, size, and modTime captured from a single open file descriptor.
+//   - Rejects directories and context cancellation.
+//   - Detects concurrent modifications that alter file size, modification time,
+//     or cause len(data) to diverge from the post-read stat size.
+//
+// Limitations:
+//   - Without advisory/mandatory file locking, an in-place overwrite of identical
+//     byte length occurring within the same filesystem timestamp tick can produce
+//     matching before/after (Size, ModTime) metadata and go undetected.
+func readFileSnapshot(ctx context.Context, fullPath string, hooks *indexTestHooks) ([]byte, int64, time.Time, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, time.Time{}, err
+	}
+	if hooks != nil && hooks.onFileRead != nil {
+		hooks.onFileRead(fullPath)
 	}
 	file, err := os.Open(fullPath)
 	if err != nil {
@@ -105,6 +131,9 @@ func readFileSnapshot(ctx context.Context, fullPath string) ([]byte, int64, time
 		}
 		return nil, 0, time.Time{}, err
 	}
+	if hooks != nil && hooks.beforeRestat != nil {
+		hooks.beforeRestat(fullPath)
+	}
 	after, err := file.Stat()
 	if err != nil {
 		return nil, 0, time.Time{}, err
@@ -121,7 +150,7 @@ type parsedSourceFile struct {
 	source      string
 	size        int64
 	modTime     time.Time
-	sha256      string
+	digest      string
 	fset        *token.FileSet
 	file        *ast.File
 	structNames []string
@@ -156,10 +185,20 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 
 	_, isDefaultHasher := idx.Hasher.(*SHA256FileHasher)
-	useCustomHasher := idx.Hasher != nil && !isDefaultHasher
 	hasher := idx.Hasher
 	if hasher == nil {
 		hasher = &SHA256FileHasher{}
+	}
+	bytesHasher, hasBytesHasher := hasher.(BytesHasher)
+	canHashBytes := idx.Hasher == nil || isDefaultHasher || hasBytesHasher
+	var hashBytesFn func([]byte) string
+	if hasBytesHasher {
+		hashBytesFn = bytesHasher.HashBytes
+	} else if canHashBytes {
+		hashBytesFn = func(data []byte) string {
+			sum := sha256.Sum256(data)
+			return hex.EncodeToString(sum[:])
+		}
 	}
 	scanner := idx.Scanner
 	if scanner == nil {
@@ -195,6 +234,9 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		return nil, err
 	}
 	metrics.ScanDuration = time.Since(scanStart)
+	if idx.hooks != nil && idx.hooks.afterScan != nil {
+		idx.hooks.afterScan()
+	}
 
 	var prevManifest *RepositoryManifest
 	if prev != nil {
@@ -202,8 +244,12 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	}
 	var detectHasher FileHasher = hasher
 	var preRead *snapshotCacheHasher
-	if !useCustomHasher {
-		preRead = &snapshotCacheHasher{entries: make(map[string]cachedFileRead)}
+	if canHashBytes {
+		preRead = &snapshotCacheHasher{
+			hashBytes: hashBytesFn,
+			hooks:     idx.hooks,
+			entries:   make(map[string]cachedFileRead),
+		}
 		detectHasher = preRead
 	}
 	changeSet, err := (&ChangeDetector{Hasher: detectHasher, RootDir: cleanRoot}).Detect(
@@ -215,6 +261,9 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 	)
 	if err != nil {
 		return nil, err
+	}
+	if idx.hooks != nil && idx.hooks.afterDetect != nil {
+		idx.hooks.afterDetect()
 	}
 
 	stats := IndexStats{
@@ -314,6 +363,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						fileSize    int64
 						fileModTime time.Time
 						digest      string
+						fromCache   bool
 						err         error
 					)
 					if preRead != nil {
@@ -321,11 +371,12 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 							sourceBytes = cached.data
 							fileSize = cached.size
 							fileModTime = cached.modTime
-							digest = cached.sha256
+							digest = cached.digest
+							fromCache = true
 						}
 					}
-					if sourceBytes == nil {
-						sourceBytes, fileSize, fileModTime, err = readFileSnapshot(parseCtx, fullPath)
+					if !fromCache {
+						sourceBytes, fileSize, fileModTime, err = readFileSnapshot(parseCtx, fullPath, idx.hooks)
 						if err != nil {
 							if errors.Is(err, os.ErrNotExist) {
 								parsedFiles[i] = parsedSourceFile{name: snap.Path, vanished: true}
@@ -340,8 +391,9 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 							})
 							return
 						}
-						sum := sha256.Sum256(sourceBytes)
-						digest = hex.EncodeToString(sum[:])
+						if canHashBytes {
+							digest = hashBytesFn(sourceBytes)
+						}
 					}
 					source := string(sourceBytes)
 					fset := token.NewFileSet()
@@ -376,7 +428,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 						source:      source,
 						size:        fileSize,
 						modTime:     fileModTime,
-						sha256:      digest,
+						digest:      digest,
 						fset:        fset,
 						file:        file,
 						structNames: structs,
@@ -415,7 +467,7 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 		parsedMetaByPath[p.name] = ManifestFile{
 			Size:    p.size,
 			ModTime: p.modTime,
-			SHA256:  p.sha256,
+			SHA256:  p.digest,
 		}
 		if structNamesByDir[p.dir] == nil {
 			structNamesByDir[p.dir] = make(map[string]struct{})
@@ -566,11 +618,11 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			if readMeta, ok := unchangedMeta[path]; ok {
 				meta.Size = readMeta.size
 				meta.ModTime = readMeta.modTime
-				meta.SHA256 = readMeta.sha256
+				meta.SHA256 = readMeta.digest
 			} else if prevMeta, exists := prev.Manifest.Files[path]; exists {
 				meta.SHA256 = prevMeta.SHA256
 			}
-		} else if !useCustomHasher {
+		} else if canHashBytes {
 			parsedMeta := parsedMetaByPath[path]
 			meta.Size = parsedMeta.Size
 			meta.ModTime = parsedMeta.ModTime
@@ -579,21 +631,46 @@ func (idx *IncrementalIndexer) Index(ctx context.Context, root string) (*IndexSt
 			meta.Size = parsedMeta.Size
 			meta.ModTime = parsedMeta.ModTime
 		}
+		dropVanishedFile := func(path string) {
+			delete(byFile, path)
+			delete(trackedFiles, path)
+			if _, parsed := parsedMetaByPath[path]; parsed {
+				stats.FilesParsed--
+			}
+			stats.ChunksEmbedded -= len(newByFile[path])
+			if addedSet[path] {
+				stats.FilesAdded--
+			} else if modifiedSet[path] {
+				stats.FilesModified--
+				stats.FilesDeleted++
+			}
+		}
 		if meta.SHA256 == "" {
-			digest, err := hasher.HashFile(ctx, filepath.Join(cleanRoot, filepath.FromSlash(path)))
+			fullPath := filepath.Join(cleanRoot, filepath.FromSlash(path))
+			digest, err := hasher.HashFile(ctx, fullPath)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
-					delete(byFile, path)
-					delete(trackedFiles, path)
-					if addedSet[path] {
-						stats.FilesAdded--
-					} else if modifiedSet[path] {
-						stats.FilesModified--
-						stats.FilesDeleted++
-					}
+					dropVanishedFile(path)
 					continue
 				}
 				return nil, fmt.Errorf("hash %q for manifest: %w", path, err)
+			}
+			// Best-effort check for legacy FileHasher (without BytesHasher):
+			// compares post-hash (Size, ModTime) against the parsed snapshot.
+			// It cannot detect same-size/same-timestamp overwrites, ABA mutations
+			// between HashFile and os.Stat, or torn reads inside HashFile.
+			if parsedMeta, ok := parsedMetaByPath[path]; ok {
+				afterInfo, statErr := os.Stat(fullPath)
+				if statErr != nil {
+					if errors.Is(statErr, os.ErrNotExist) {
+						dropVanishedFile(path)
+						continue
+					}
+					return nil, fmt.Errorf("stat %q after manifest hash: %w", path, statErr)
+				}
+				if afterInfo.Size() != parsedMeta.Size || !afterInfo.ModTime().Equal(parsedMeta.ModTime) {
+					return nil, fmt.Errorf("file %q changed before manifest hashing", path)
+				}
 			}
 			meta.SHA256 = digest
 		}
